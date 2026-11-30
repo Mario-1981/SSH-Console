@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { createPortal } from 'react-dom';
 import { Download, PlusSquare, Share, Smartphone, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { usePWAInstall } from '../hooks/usePWAInstall';
@@ -54,18 +55,19 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
         </span>
       </button>
 
-      {showIOSGuide && (
-        <div
-          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-xs p-0 sm:p-4"
-          onClick={() => setShowIOSGuide(false)}
-          role="dialog"
-          aria-modal="true"
-          aria-labelledby="ios-pwa-guide-title"
-        >
+      {showIOSGuide && typeof document !== 'undefined' &&
+        createPortal(
           <div
-            className="w-full sm:max-w-sm rounded-t-2xl sm:rounded-xl bg-white dark:bg-slate-900 border-t sm:border border-slate-200 dark:border-slate-800 p-5 pb-safe shadow-2xl"
-            onClick={(e) => e.stopPropagation()}
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 backdrop-blur-xs p-0 sm:p-4"
+            onClick={() => setShowIOSGuide(false)}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="ios-pwa-guide-title"
           >
+            <div
+              className="w-full sm:max-w-sm rounded-t-2xl sm:rounded-xl bg-white dark:bg-slate-900 border-t sm:border border-slate-200 dark:border-slate-800 px-5 pt-5 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] shadow-2xl"
+              onClick={(e) => e.stopPropagation()}
+            >
             <div className="w-10 h-1 rounded-full bg-slate-300 dark:bg-slate-700 mx-auto mb-4 sm:hidden" />
             <div className="flex items-start justify-between gap-3">
               <div className="flex items-center gap-2.5">
@@ -131,7 +133,8 @@ export function PWAInstallButton({ variant = 'header' }: PWAInstallButtonProps) 
               {tr('Verstanden', 'Got it')}
             </button>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );

@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
   AlertTriangle,
   Bell,
@@ -492,12 +493,13 @@ export function BackgroundJobsBell({
         )}
       </div>
 
-      {/* Non-blocking Completion Toast (works across all tabs incl. SSH-Shell) */}
-      {toastJob && !selectedJob && (
-        <div
-          role="status"
-          className="fixed bottom-5 right-5 z-40 w-[22rem] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl p-4 flex items-start gap-3"
-        >
+      {/* Non-blocking Completion Toast (portal avoids header backdrop-filter containing block) */}
+      {toastJob && !selectedJob && typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            role="status"
+            className="fixed bottom-20 lg:bottom-5 right-4 lg:right-5 z-50 w-[22rem] max-w-[calc(100vw-2rem)] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg shadow-xl p-4 flex items-start gap-3"
+          >
           <div className="mt-0.5">{renderStatusIcon(toastJob.status, 'w-5 h-5 shrink-0')}</div>
           <div className="flex-1 min-w-0">
             <div className="flex items-start justify-between gap-2">
@@ -549,23 +551,25 @@ export function BackgroundJobsBell({
                 {tr('Später', 'Later')}
               </button>
             </div>
-          </div>
-        </div>
-      )}
+            </div>
+          </div>,
+          document.body
+        )}
 
-      {/* Detailed Job Result Modal (overlays current tab without disconnecting SSH-Shell) */}
-      {selectedJob && (
-        <div
-          className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-black/75 backdrop-blur-[1px] flex items-center justify-center p-4"
-          onClick={() => onSelectJob(null)}
-        >
+      {/* Detailed Job Result Modal (portal avoids header backdrop-filter containing block) */}
+      {selectedJob && typeof document !== 'undefined' &&
+        createPortal(
           <div
-            role="dialog"
-            aria-modal="true"
-            aria-label={selectedJob.title}
-            onClick={(e) => e.stopPropagation()}
-            className="w-full max-w-4xl max-h-[88vh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+            className="fixed inset-0 z-50 bg-slate-950/60 dark:bg-black/75 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-4"
+            onClick={() => onSelectJob(null)}
           >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-label={selectedJob.title}
+              onClick={(e) => e.stopPropagation()}
+              className="w-full max-w-4xl max-h-[88dvh] bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl shadow-2xl flex flex-col overflow-hidden"
+            >
             {/* Modal Header */}
             <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/60 flex items-start justify-between gap-4 shrink-0">
               <div className="flex items-start gap-3 min-w-0">
@@ -790,7 +794,8 @@ export function BackgroundJobsBell({
               )}
             </div>
           </div>
-        </div>
+        </div>,
+        document.body
       )}
     </>
   );
