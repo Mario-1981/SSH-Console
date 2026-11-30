@@ -1,4 +1,4 @@
-name: Build & Release Debian Package (.deb)
+name: Build & Release Debian/Ubuntu Package (.deb)
 
 on:
   push:
@@ -54,26 +54,35 @@ jobs:
           fi
           npm run build
 
-      - name: Vorkompiliertes Debian-13-(Trixie)-Paket (amd64) bauen
+      - name: Vorkompiliertes Debian/Ubuntu-Paket (amd64, statisches Binary) bauen
         run: |
           docker run --rm \
-            -e DEB_VERSION="${{ steps.meta.outputs.version }}" \
             -e CARGO_TARGET_DIR="/tmp/cargo-target" \
+            -e OPENSSL_STATIC="1" \
+            -e OPENSSL_DIR="/usr" \
+            -e OPENSSL_LIB_DIR="/usr/lib" \
+            -e OPENSSL_INCLUDE_DIR="/usr/include" \
             -v "${GITHUB_WORKSPACE}:/work" \
             -w /work/rust-app \
-            debian:trixie \
-            bash -lc '
-              set -euo pipefail
-              apt-get update
-              apt-get install -y --no-install-recommends \
-                cargo rustc build-essential pkg-config libssl-dev ca-certificates dpkg-dev
-              chmod +x debian/build-deb.sh
-              ./debian/build-deb.sh /work/dist
+            rust:1-alpine3.24 \
+            sh -ec '
+              apk add --no-cache build-base pkgconf openssl-dev openssl-libs-static ca-certificates
+              cargo build --release
+              strip /tmp/cargo-target/release/ssh-console
+              cp /tmp/cargo-target/release/ssh-console /work/rust-app/ssh-console-static-amd64
             '
+          file rust-app/ssh-console-static-amd64
+          chmod +x rust-app/debian/build-deb.sh
+          DEB_VERSION="${{ steps.meta.outputs.version }}" \
+          DEB_ARCH="amd64" \
+          PREBUILT_BINARY="${GITHUB_WORKSPACE}/rust-app/ssh-console-static-amd64" \
+            ./rust-app/debian/build-deb.sh "${GITHUB_WORKSPACE}/dist"
+          rm -f rust-app/ssh-console-static-amd64
           mkdir -p release-assets
           cp rust-app/ssh-console_*_amd64.deb release-assets/
+          dpkg-deb -I release-assets/ssh-console_*_amd64.deb
 
-      - name: Universelles Debian-Paket (all) bauen
+      - name: Universelles Debian/Ubuntu-Paket (all) bauen
         env:
           DEB_VERSION: ${{ steps.meta.outputs.version }}
         run: |
@@ -83,6 +92,7 @@ jobs:
             const pkg = buildDebianPackage(process.cwd(), process.cwd() + '/rust-app');
             fs.writeFileSync('release-assets/' + pkg.fileName, pkg.buffer);
           "
+          dpkg-deb -I release-assets/ssh-console_*_all.deb
           ls -lh release-assets/
 
       - name: Pakete als Workflow-Artefakt speichern

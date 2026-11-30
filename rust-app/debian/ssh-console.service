@@ -13,19 +13,22 @@ Environment=SSH_CONSOLE_BIND=0.0.0.0:3000
 Environment=SSH_CONSOLE_DATA_DIR=/var/lib/ssh-console
 Environment=SSH_CONSOLE_STATIC_DIR=/opt/ssh-console/dist
 Environment=SSH_CONSOLE_SRC_DIR=/opt/ssh-console/rust-src
+Environment=SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+Environment=SSL_CERT_DIR=/etc/ssl/certs
 Environment=RUST_LOG=info
 EnvironmentFile=-/etc/default/ssh-console
 Restart=on-failure
 RestartSec=3
 
-# Systemd Hardening (Debian Trixie)
+# Systemd Hardening (Debian, Ubuntu & Derivate)
 NoNewPrivileges=yes
 PrivateTmp=yes
 ProtectSystem=strict
 ProtectHome=yes
 ReadWritePaths=/var/lib/ssh-console
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
-CapabilityBoundingSet=
+AmbientCapabilities=CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_RAW
 LockPersonality=yes
 
 [Install]

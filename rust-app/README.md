@@ -1,6 +1,6 @@
-# SSH Console — Rust SSH-Befehls-, Zertifikats- & BMC-Konsole für Debian Trixie
+# SSH Console — Rust SSH-Befehls-, Zertifikats- & BMC-Konsole
 
-Ein schlankes, in Rust (Axum + Tokio + SQLite + Argon2 + AES-256-GCM) geschriebenes Webinterface für **Debian 13 (Trixie)** zur passwortlosen Ausführung von SSH-Befehlen und Befehlsketten mit OpenSSH-Schlüsselpaaren oder CA-signierten Benutzerzertifikaten, 60-Sekunden-Ping-Dashboard und BMC-HTTPS-Prüfung.
+Ein schlankes, in Rust (Axum + Tokio + SQLite + Argon2 + AES-256-GCM) geschriebenes Webinterface für **Alpine Linux (Docker)** sowie **Debian, Ubuntu und Debian-Derivate** zur passwortlosen Ausführung von SSH-Befehlen und Befehlsketten mit OpenSSH-Schlüsselpaaren oder CA-signierten Benutzerzertifikaten, Auto-Ping-Dashboard und BMC-HTTPS-Prüfung.
 
 ## Funktionen
 
@@ -12,13 +12,13 @@ Ein schlankes, in Rust (Axum + Tokio + SQLite + Argon2 + AES-256-GCM) geschriebe
   - `zertifikat.pub` (Öffentlicher Schlüssel)
   - `zertifikat-cert.pub` (Optionales CA-signiertes OpenSSH-Benutzerzertifikat)
 
-## Installation auf Debian Trixie
+## Installation auf Debian, Ubuntu & Derivaten
 
-Per `.deb`-Paket:
+Per `.deb`-Paket (funktioniert auf Debian 11/12/13, Ubuntu 20.04/22.04/24.04/25.04+, Linux Mint, Pop!_OS, Proxmox usw.):
 
 ```bash
 sudo apt update
-sudo apt install ./ssh-console_1.0.0_all.deb
+sudo apt install ./ssh-console_*_amd64.deb
 ```
 
 Oder direkt aus dem Quellcode:

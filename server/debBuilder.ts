@@ -112,6 +112,8 @@ SSH_CONSOLE_BIND=0.0.0.0:3000
 SSH_CONSOLE_DATA_DIR=/var/lib/ssh-console
 SSH_CONSOLE_STATIC_DIR=/opt/ssh-console/dist
 SSH_CONSOLE_SRC_DIR=/opt/ssh-console/rust-src
+SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+SSL_CERT_DIR=/etc/ssl/certs
 RUST_LOG=info
 `;
     fs.writeFileSync(path.join(defaultsDir, 'ssh-console'), defaultsContent, { mode: 0o644 });
@@ -121,13 +123,34 @@ RUST_LOG=info
       mode: 0o644,
     });
 
-    // 6. DEBIAN/postinst
+    // 6. DEBIAN/postinst (POSIX sh — kompatibel mit Debian, Ubuntu & allen Derivaten)
     const postinst = `#!/bin/sh
 set -e
 
+rustc_meets_min() {
+  ver="$("$1" --version 2>/dev/null | awk '{print $2}' | cut -d- -f1)"
+  major="$(printf '%s' "$ver" | cut -d. -f1)"
+  minor="$(printf '%s' "$ver" | cut -d. -f2)"
+  case "$major" in ''|*[!0-9]*) return 1 ;; esac
+  case "$minor" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -gt 1 ] || { [ "$major" -eq 1 ] && [ "$minor" -ge 85 ]; }
+}
+
 if [ "$1" = "configure" ]; then
+  NOLOGIN="/bin/false"
+  if [ -x /usr/sbin/nologin ]; then
+    NOLOGIN="/usr/sbin/nologin"
+  elif [ -x /sbin/nologin ]; then
+    NOLOGIN="/sbin/nologin"
+  fi
+
   if ! id -u ssh-console >/dev/null 2>&1; then
-    adduser --system --group --home /var/lib/ssh-console --no-create-home --shell /usr/sbin/nologin ssh-console
+    if command -v adduser >/dev/null 2>&1; then
+      adduser --system --group --home /var/lib/ssh-console --no-create-home --shell "$NOLOGIN" ssh-console
+    else
+      getent group ssh-console >/dev/null 2>&1 || groupadd --system ssh-console
+      useradd --system --gid ssh-console --home-dir /var/lib/ssh-console --no-create-home --shell "$NOLOGIN" ssh-console
+    fi
   fi
 
   mkdir -p /var/lib/ssh-console /opt/ssh-console/dist
@@ -140,8 +163,44 @@ if [ "$1" = "configure" ]; then
   export CARGO_HOME="$BUILD_TMP/cargo-home"
   export CARGO_TARGET_DIR="$BUILD_TMP/target"
 
-  (cd /opt/ssh-console/rust-src && cargo build --release)
+  CARGO_BIN=""
+  RUSTC_BIN=""
+  if command -v rustc >/dev/null 2>&1 && command -v cargo >/dev/null 2>&1 && rustc_meets_min rustc; then
+    CARGO_BIN="$(command -v cargo)"
+    RUSTC_BIN="$(command -v rustc)"
+  else
+    for candidate in /usr/bin/rustc-1.*; do
+      if [ -x "$candidate" ] && rustc_meets_min "$candidate"; then
+        suffix="\${candidate#/usr/bin/rustc}"
+        if [ -x "/usr/bin/cargo$suffix" ]; then
+          RUSTC_BIN="$candidate"
+          CARGO_BIN="/usr/bin/cargo$suffix"
+          break
+        fi
+      fi
+    done
+  fi
+
+  if [ -z "$CARGO_BIN" ] && [ -x /root/.cargo/bin/rustc ] && [ -x /root/.cargo/bin/cargo ] && rustc_meets_min /root/.cargo/bin/rustc; then
+    RUSTC_BIN="/root/.cargo/bin/rustc"
+    CARGO_BIN="/root/.cargo/bin/cargo"
+  fi
+
+  if [ -z "$CARGO_BIN" ]; then
+    echo "SSH Console: System-rustc ist aelter als 1.85 oder nicht vorhanden - lade temporaere Rust-Toolchain via rustup..."
+    export RUSTUP_HOME="$BUILD_TMP/rustup"
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+      | sh -s -- -y --no-modify-path --profile minimal --default-toolchain stable
+    export PATH="$CARGO_HOME/bin:$PATH"
+    CARGO_BIN="$CARGO_HOME/bin/cargo"
+    RUSTC_BIN="$CARGO_HOME/bin/rustc"
+  fi
+
+  (cd /opt/ssh-console/rust-src && RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --release)
   install -m 0755 "$CARGO_TARGET_DIR/release/ssh-console" /usr/local/bin/ssh-console
+  if command -v strip >/dev/null 2>&1; then
+    strip /usr/local/bin/ssh-console 2>/dev/null || true
+  fi
 
   rm -rf "$BUILD_TMP"
   trap - EXIT
@@ -201,7 +260,7 @@ exit 0
 `;
     fs.writeFileSync(path.join(debianDir, 'postrm'), postrm, { mode: 0o755 });
 
-    // 9. DEBIAN/control
+    // 9. DEBIAN/control (kompatibel mit Debian 11/12/13, Ubuntu 20.04/22.04/24.04/25.04+ & Derivaten)
     const installedSizeKb = directorySizeKb(stageDir);
     const control = `Package: ${PACKAGE_NAME}
 Version: ${PACKAGE_VERSION}
@@ -210,21 +269,25 @@ Priority: optional
 Architecture: ${PACKAGE_ARCH}
 Installed-Size: ${installedSizeKb}
 Maintainer: SSH Console Maintainers <admin@localhost>
-Depends: openssh-client, iputils-ping, curl, ca-certificates, adduser, build-essential, pkg-config, libssl-dev, cargo, rustc
+Depends: openssh-client, iputils-ping, curl, openssl, ca-certificates, adduser, build-essential, pkg-config | pkgconf, libssl-dev
+Recommends: cargo, rustc
 Description: SSH Console - SSH-Befehls-, Zertifikats- & BMC-Webkonsole
- Selbstgehostetes Webinterface fuer Debian 13 (Trixie) zur passwortlosen
- Ausfuehrung von SSH-Befehlen und Befehlsketten mit OpenSSH-Schluesselpaaren
- oder CA-signierten Benutzerzertifikaten, 60-Sekunden-Ping-Dashboard und
- BMC-HTTPS-Pruefung.
+ Selbstgehostetes Webinterface fuer Debian, Ubuntu und Debian-Derivate zur
+ passwortlosen Ausfuehrung von SSH-Befehlen, Befehlsketten und Workflows mit
+ OpenSSH-Schluesselpaaren oder CA-signierten Benutzerzertifikaten,
+ Multi-Tab-SSH-Shell, Auto-Ping-Dashboard und BMC-HTTPS-Pruefung.
  .
  Enthaelt die fertig gebaute Web-Oberflaeche sowie den vollstaendigen
  Rust-Quellcode und kompiliert das native Server-Binary bei der Installation
- automatisch fuer die Architektur des Zielservers (amd64/arm64).
+ automatisch fuer die Architektur des Zielservers (amd64/arm64). Falls das
+ Zielsystem ein aelteres rustc (< 1.85, z. B. Ubuntu 22.04/24.04 oder Debian 12)
+ mitbringt, wird waehrend der Installation automatisch eine temporaere
+ aktuelle Rust-Toolchain verwendet und danach rueckstandslos entfernt.
 `;
     fs.writeFileSync(path.join(debianDir, 'control'), control, { mode: 0o644 });
 
-    // 10. Echtes .deb-Paket via dpkg-deb erzeugen
-    execFileSync('dpkg-deb', ['--root-owner-group', '--build', stageDir, outDebPath], {
+    // 10. Echtes .deb-Paket via dpkg-deb mit -Zxz fuer maximale Debian/Ubuntu-Kompatibilitaet erzeugen
+    execFileSync('dpkg-deb', ['-Zxz', '--root-owner-group', '--build', stageDir, outDebPath], {
       stdio: 'pipe',
       timeout: 60_000,
     });

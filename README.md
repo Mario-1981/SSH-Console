@@ -1,6 +1,6 @@
 # SSH Console
 
-A self-hosted web console for managing Linux servers with **OpenSSH certificates** and **SSH keypairs**, featuring a built-in **SSH Certificate Authority (CA) manager**, **single & batch CA signing**, **policy-enforced user self-signing**, **automatic re-certification until revocation or rights removal**, **granular user groups**, a scalable **staggered Ping & Dual-BMC Dashboard**, a **multi-tab interactive browser SSH Shell**, **single commands, command chains & JSON workflows**, **background jobs**, **OIDC SSO / 2FA / Passkeys**, **Docker & Debian 13 (Trixie)** packaging, and an automated **`curl` certificate upload & rotation API**.
+A self-hosted web console for managing Linux servers with **OpenSSH certificates** and **SSH keypairs**, featuring a built-in **SSH Certificate Authority (CA) manager**, **single & batch CA signing**, **policy-enforced user self-signing**, **automatic re-certification until revocation or rights removal**, **granular user groups**, a scalable **staggered Ping & Dual-BMC Dashboard**, a **multi-tab interactive browser SSH Shell**, **single commands, command chains & JSON workflows**, **background jobs**, **OIDC SSO / 2FA / Passkeys**, **Alpine Linux Docker & Debian/Ubuntu `.deb`** packaging, and an automated **`curl` certificate upload & rotation API**.
 
 Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** production backend, alongside a feature-parity Node.js/Express development server.
 
@@ -42,7 +42,7 @@ Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** p
 
 ### Option 1: Docker & Docker Compose (Recommended)
 
-A multi-stage [`Dockerfile`](./Dockerfile) (Node.js frontend build → Rust release build → minimal `debian:trixie-slim` runtime) and [`docker-compose.yml`](./docker-compose.yml) are included. Prebuilt container images are published automatically to GitHub Container Registry (GHCR) by `.github/workflows/release-docker.yml`.
+A multi-stage [`Dockerfile`](./Dockerfile) (Node.js Alpine frontend build → static musl Rust release build → minimal `alpine:3.24` runtime) and [`docker-compose.yml`](./docker-compose.yml) are included. Prebuilt container images are published automatically to GitHub Container Registry (GHCR) by `.github/workflows/release-docker.yml`.
 
 #### Pull from GHCR & run with Docker Compose
 
@@ -78,9 +78,9 @@ Open `http://<server-ip>:3000` in your browser to complete the one-time initial 
 
 ---
 
-### Option 2: Debian 13 (Trixie) `.deb` Package
+### Option 2: Debian, Ubuntu & Derivatives `.deb` Package
 
-Download the latest `ssh-console_<version>_amd64.deb` package from GitHub Releases (built automatically by `.github/workflows/release-deb.yml`) and install it:
+Download the latest `ssh-console_<version>_amd64.deb` (statically linked — works across Debian 11/12/13, Ubuntu 20.04/22.04/24.04/25.04+, Linux Mint, Pop!_OS, Proxmox VE, etc. without glibc/OpenSSL mismatches) or `ssh-console_<version>_all.deb` (for arm64 & other architectures) from GitHub Releases and install it:
 
 ```bash
 sudo apt update
@@ -89,7 +89,7 @@ sudo apt install ./ssh-console_*_amd64.deb
 
 The package automatically:
 1. Installs the compiled Rust binary (`/usr/local/bin/ssh-console`) and built frontend (`/opt/ssh-console/dist`).
-2. Installs required runtime packages (`openssh-client` incl. `ssh` & `ssh-keygen`, `iputils-ping`, `curl`, `ca-certificates`).
+2. Installs required runtime packages (`openssh-client` incl. `ssh` & `ssh-keygen`, `iputils-ping`, `curl`, `openssl`, `ca-certificates`, `adduser`).
 3. Creates a dedicated system user (`ssh-console`) and data directory (`/var/lib/ssh-console`).
 4. Installs and starts the hardened `ssh-console.service` systemd unit.
 
@@ -99,13 +99,12 @@ Verify the service:
 sudo systemctl status ssh-console
 ```
 
-To build the `.deb` package locally on Debian 13 (Trixie):
+To build the `.deb` package locally on Debian, Ubuntu, or a derivative:
 
 ```bash
 npm install --legacy-peer-deps
 npm run build
 cd rust-app
-cargo build --release
 ./debian/build-deb.sh
 ```
 
@@ -115,8 +114,8 @@ cargo build --release
 
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
-| [`.github/workflows/release-docker.yml`](./.github/workflows/release-docker.yml) | Push to `main`/`master`, `v*` tags, manual | Builds & publishes multi-arch Docker images (`linux/amd64`, plus `linux/arm64` on `v*` tags or manual selection) to GHCR |
-| [`.github/workflows/release-deb.yml`](./.github/workflows/release-deb.yml) | `v*` tags, manual | Builds Debian 13 (Trixie) `.deb` packages and attaches them to a GitHub Release |
+| [`.github/workflows/release-docker.yml`](./.github/workflows/release-docker.yml) | Push to `main`/`master`, `v*` tags, manual | Builds & publishes multi-arch Alpine Linux Docker images (`linux/amd64`, plus `linux/arm64` on `v*` tags or manual selection) to GHCR |
+| [`.github/workflows/release-deb.yml`](./.github/workflows/release-deb.yml) | `v*` tags, manual | Builds cross-distro Debian/Ubuntu `.deb` packages (`amd64` static + `all`) and attaches them to a GitHub Release |
 | [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) | Changes in `docs/`, manual | Builds & deploys the bilingual `/docs` site to **GitHub Pages** |
 
 To enable the hosted documentation in your fork/repository, open **Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.

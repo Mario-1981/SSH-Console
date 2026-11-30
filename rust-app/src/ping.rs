@@ -20,7 +20,7 @@ pub struct PingState {
 
 pub type SharedPingState = Arc<RwLock<PingState>>;
 
-/// Prüft eine Ziel-IP per `/bin/ping -c 1 -W 2` (iputils-ping unter Debian Trixie)
+/// Prüft eine Ziel-IP per `iputils-ping` (`-c 1 -W 2`) unter Alpine, Debian & Ubuntu
 /// mit automatischem Fallback auf einen TCP-Connect zum SSH-Port.
 pub async fn check_server_reachability(
     server: &UserServer,
@@ -33,13 +33,9 @@ pub async fn check_server_reachability(
         .map(|addr| addr.is_ipv6())
         .unwrap_or(false);
 
-    let ping_bin = if std::path::Path::new("/bin/ping").exists() {
-        Some("/bin/ping")
-    } else if std::path::Path::new("/usr/bin/ping").exists() {
-        Some("/usr/bin/ping")
-    } else {
-        None
-    };
+    let ping_bin = ["/bin/ping", "/usr/bin/ping", "/usr/sbin/ping", "/sbin/ping"]
+        .into_iter()
+        .find(|p| std::path::Path::new(p).exists());
 
     if let Some(bin) = ping_bin {
         let started = Instant::now();

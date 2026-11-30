@@ -1,0 +1,58 @@
+# Multi-Stage Build für Alpine Linux 3.24 (statisches musl-Binary)
+FROM rust:1-alpine3.24 AS builder
+
+RUN apk add --no-cache \
+    build-base \
+    pkgconf \
+    openssl-dev \
+    openssl-libs-static \
+    ca-certificates
+
+WORKDIR /build
+COPY Cargo.toml ./
+COPY .cargo ./.cargo
+COPY src ./src
+
+ENV OPENSSL_STATIC=1 \
+    OPENSSL_DIR=/usr \
+    OPENSSL_LIB_DIR=/usr/lib \
+    OPENSSL_INCLUDE_DIR=/usr/include
+
+RUN cargo build --release && strip /build/target/release/ssh-console
+
+FROM alpine:3.24
+
+RUN apk add --no-cache \
+    openssh-client \
+    openssh-keygen \
+    iputils-ping \
+    curl \
+    openssl \
+    ca-certificates \
+    tini \
+    && addgroup -S ssh-console \
+    && adduser -S -D -H -h /var/lib/ssh-console -s /sbin/nologin -G ssh-console ssh-console \
+    && mkdir -p /var/lib/ssh-console /opt/ssh-console/dist \
+    && chown -R ssh-console:ssh-console /var/lib/ssh-console /opt/ssh-console \
+    && chmod 0700 /var/lib/ssh-console
+
+COPY --from=builder /build/target/release/ssh-console /usr/local/bin/ssh-console
+RUN chmod 0755 /usr/local/bin/ssh-console
+
+USER ssh-console
+WORKDIR /opt/ssh-console
+
+ENV SSH_CONSOLE_BIND=0.0.0.0:3000 \
+    SSH_CONSOLE_DATA_DIR=/var/lib/ssh-console \
+    SSH_CONSOLE_STATIC_DIR=/opt/ssh-console/dist \
+    SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
+    SSL_CERT_DIR=/etc/ssl/certs \
+    RUST_LOG=info
+
+EXPOSE 3000
+VOLUME ["/var/lib/ssh-console"]
+
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -fsS http://127.0.0.1:3000/api/status >/dev/null || exit 1
+
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ssh-console"]
