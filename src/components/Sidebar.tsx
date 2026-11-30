@@ -102,7 +102,7 @@ export function Sidebar({
         </button>
       </div>
 
-      <nav className="flex-1 overflow-y-auto px-3 py-4 space-y-6">
+      <nav className="flex-1 min-h-0 overflow-y-auto px-3 py-4 space-y-6">
         <div>
           <p className="px-2.5 mb-2 text-xs font-medium text-slate-500 dark:text-slate-400">
             {tr('Arbeitsbereich', 'Workspace')}
@@ -224,7 +224,7 @@ export function Sidebar({
 
   return (
     <>
-      <aside className="hidden lg:block shrink-0">{content}</aside>
+      <aside className="hidden lg:block shrink-0 sticky top-0 h-dvh self-start">{content}</aside>
       {mobileOpen && (
         <div className="fixed inset-0 z-40 lg:hidden flex">
           <div
