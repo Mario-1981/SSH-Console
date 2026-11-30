@@ -182,7 +182,7 @@ export function Sidebar({
         )}
       </nav>
 
-      <div className="p-4 pb-safe border-t border-slate-200 dark:border-slate-800 shrink-0 space-y-2.5">
+      <div className="px-4 pt-4 pb-[calc(1.25rem+env(safe-area-inset-bottom,0px))] border-t border-slate-200 dark:border-slate-800 shrink-0 space-y-2.5">
         <div className="flex items-center justify-between gap-2">
           <div className="min-w-0">
             <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate">{user.displayName}</p>
