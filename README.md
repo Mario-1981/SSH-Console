@@ -1,5 +1,7 @@
 # SSH Console
 
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
+
 A self-hosted web console for managing Linux servers with **OpenSSH certificates** and **SSH keypairs**, featuring a built-in **SSH Certificate Authority (CA) manager**, **single & batch CA signing**, **policy-enforced user self-signing**, **automatic re-certification until revocation or rights removal**, **granular user groups**, a scalable **staggered Ping & Dual-BMC Dashboard**, a **multi-tab interactive browser SSH Shell**, **single commands, command chains & JSON workflows**, **background jobs**, **OIDC SSO / 2FA / Passkeys**, **Alpine Linux Docker & Debian/Ubuntu `.deb`** packaging, and an automated **`curl` certificate upload & rotation API**.
 
 Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** production backend, alongside a feature-parity Node.js/Express development server.
@@ -280,4 +282,6 @@ Persistent files in `/var/lib/ssh-console`:
 
 ## License
 
-MIT
+This project is licensed under the **MIT License** — see the [LICENSE](./LICENSE) file for details.
+
+You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of this software, provided that the copyright notice and license terms are included in all copies or substantial portions of the software. The software is provided "as is", without warranty of any kind.
