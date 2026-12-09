@@ -37,9 +37,12 @@ alt_url: /de/ueberblick.html
 - **Commands, JSON Workflows, Background Jobs & Multi-Tab SSH Shell**
   - Reusable single commands, linear command chains (`sleep`, `&&` / `;`), and complex **JSON Workflows** (typed runtime variables incl. masked secrets, `if`/`else`, `loop`, output filters, and table/JSON/template formatting).
   - Parallel batch execution directly from the Dashboard plus a **Background Jobs** queue for long-running batches with progress tracking.
-  - Multi-tab interactive browser PTY SSH terminal (`xterm.js` over WebSockets) for saved servers or ad-hoc IP addresses.
-- **Bilingual Interface (`DE / EN`)**
-  - Instant German and English UI switcher on every screen.
+  - Multi-tab interactive browser PTY SSH terminal (`xterm.js` over WebSockets) for saved servers or ad-hoc IP addresses — including a touch extra-keys toolbar (`ESC`, `TAB`, `CTRL`, arrow keys, `|`, `/`, `~`, `Ctrl+C`/`D`/`Z`/`L`) on mobile devices.
+- **Modern UX: Light & Dark Mode, Searchable Dropdowns, Mobile PWA & `DE / EN`**
+  - Switchable **Light & Dark Mode** and searchable free-text dropdown menus across servers, commands, certificates, and settings.
+  - Installable **Progressive Web App (PWA)** for **iPhone, iPad, and Android** (home-screen standalone mode, responsive drawer navigation, safe-area support, and install assistant).
+  - Instant German and English UI switcher (`DE / EN`) on every screen.
+  - Released under the **MIT License**.
 
 ---
 
@@ -47,10 +50,10 @@ alt_url: /de/ueberblick.html
 
 SSH Console ships with **one shared React/TypeScript frontend** and **two feature-parity backends**:
 
-| Component | Production Backend (Debian 13 / Docker) | Development Backend (Node.js) |
+| Component | Production Backend (Alpine Docker / Debian & Ubuntu) | Development Backend (Node.js) |
 | --- | --- | --- |
 | **Runtime** | Native Rust (`Axum` + `Tokio`) | Node.js 20+ (`Express` + `tsx`) |
-| **Database** | SQLite (`WAL` mode) at `/var/lib/ssh-console/ssh-console.sqlite` | Local JSON store at `data/trixiessh.json` |
+| **Database** | SQLite (`WAL` mode) at `/var/lib/ssh-console/ssh-console.sqlite` (optional MariaDB / MySQL migration in Admin Settings) | Local JSON store at `data/trixiessh.json` |
 | **Secret Vault** | AES-256-GCM with 256-bit `/var/lib/ssh-console/vault.key` (`0600`) | AES-256-GCM with `data/master.key` (`0600`) or `TRIXIESSH_MASTER_KEY` |
 | **Password Hashing** | Argon2id (per-user random salt) | `scrypt` (per-user random salt) |
 | **SSH & CA Engine** | Native OpenSSH client (`/usr/bin/ssh`, `ssh-keygen`) + PTY WebSocket bridge | Native OpenSSH client (`ssh`, `ssh-keygen`) + PTY WebSocket bridge |

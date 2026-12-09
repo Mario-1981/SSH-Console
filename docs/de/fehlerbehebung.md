@@ -59,7 +59,7 @@ alt_url: /en/troubleshooting.html
 ## Ping-Dashboard & BMC
 
 ### Dashboard zeigt `tcp-ping` statt `icmp-ping`
-- **Ursache**: `/bin/ping` ist nicht installiert oder der Prozess besitzt keine ICMP-Rechte (häufig in restriktiven Containern ohne `--cap-add=NET_RAW` oder gehärteten systemd-Units mit leerem `CapabilityBoundingSet`).
+- **Ursache**: `ping` (`iputils-ping`) ist nicht installiert oder die Umgebung blockiert Raw-Sockets (z. B. durch benutzerdefinierte Container-Richtlinien wie `no-new-privileges` / `cap_drop: ALL`). Im offiziellen Alpine-Docker-Image sowie in der mitgelieferten systemd-Unit (`CAP_NET_RAW`) funktioniert natives ICMP-Ping standardmäßig ohne zusätzliche Compose-Optionen.
 - **Verhalten**: SSH Console wechselt automatisch auf einen TCP-Connect-Test auf den SSH-Port des Servers (Standard `22`), der die Erreichbarkeit auch ohne Raw-Sockets zuverlässig ermittelt.
 
 ### Warum wird eine Offline-IP seltener geprüft als mein eingestelltes Intervall?
@@ -73,9 +73,10 @@ alt_url: /en/troubleshooting.html
 
 ## SSO, 2FA & Passkeys
 
-### Passkeys oder Sicherheitsschlüssel lassen sich nicht registrieren
-- WebAuthn verlangt **HTTPS** mit gültigem Zertifikat (oder `http://localhost` bei lokaler Entwicklung). Unverschlüsselte IP-Aufrufe wie `http://192.168.1.10:3000` werden vom Browser abgelehnt.
+### Passkeys, Sicherheitsschlüssel oder Mobile-PWA-Installation funktionieren nicht
+- WebAuthn sowie der Service Worker für die **PWA-Installation (Android/iOS)** verlangen **HTTPS** mit gültigem Zertifikat (oder `http://localhost` bei lokaler Entwicklung). Unverschlüsselte IP-Aufrufe wie `http://192.168.1.10:3000` werden vom Browser abgelehnt.
 - Prüfen Sie, ob **Admin → Anmeldung & SSO → Öffentliche URL** exakt der Domain in der Browser-Adresszeile entspricht.
+- Auf iPhone und iPad erfolgt die PWA-Installation über **Safari → Teilen → Zum Home-Bildschirm**.
 
 ### SSO meldet „Redirect URI mismatch“
 - Hinterlegen Sie unter **Admin → Anmeldung & SSO → Öffentliche URL** exakt Ihre externe HTTPS-URL ohne abschließenden Schrägstrich (z. B. `https://ssh.example.net`).

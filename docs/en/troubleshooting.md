@@ -59,7 +59,7 @@ alt_url: /de/fehlerbehebung.html
 ## Ping Dashboard & BMC
 
 ### Dashboard shows `tcp-ping` instead of `icmp-ping`
-- **Cause**: Either `/bin/ping` is not installed, or the process lacks ICMP permission (common inside restricted containers without `--cap-add=NET_RAW` or hardened systemd units with empty `CapabilityBoundingSet`).
+- **Cause**: Either `ping` (`iputils-ping`) is not installed, or the runtime blocks raw sockets (for example due to custom container policies such as `no-new-privileges` / `cap_drop: ALL`). In the official Alpine Docker image and the included systemd unit (`CAP_NET_RAW`), native ICMP ping works out of the box without extra Compose capability flags.
 - **Behavior**: SSH Console automatically falls back to a TCP connect probe on each server's SSH port (default `22`), which reliably confirms SSH reachability without needing raw sockets.
 
 ### Why is an offline IP checked less frequently than my configured interval?
@@ -73,9 +73,10 @@ alt_url: /de/fehlerbehebung.html
 
 ## SSO, 2FA & Passkeys
 
-### Passkeys or Security Keys fail to register or sign in
-- WebAuthn requires **HTTPS** with a valid certificate (or `http://localhost` in development). Plain IP addresses over HTTP (e.g. `http://192.168.1.10:3000`) are rejected by browsers.
+### Passkeys, Security Keys, or Mobile PWA installation fail
+- WebAuthn and the Service Worker required for **Mobile PWA installation (Android/iOS)** require **HTTPS** with a valid certificate (or `http://localhost` in development). Plain IP addresses over HTTP (e.g. `http://192.168.1.10:3000`) are rejected by browsers.
 - Make sure **Admin → Authentication & SSO → Public URL** matches the exact origin in the browser address bar.
+- On iPhone and iPad, install the PWA via **Safari → Share → Add to Home Screen**.
 
 ### SSO callback returns redirect URI mismatch
 - Set **Public URL** under **Admin → Authentication & SSO** to your exact external URL (without trailing slash, e.g. `https://ssh.example.net`).

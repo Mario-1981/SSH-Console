@@ -6,13 +6,13 @@ alt_url: /en/installation.html
 
 # Installation & Betrieb
 
-SSH Console steht als **Docker-Image (inkl. GitHub Container Registry / GHCR)** sowie als natives **Debian-13-(Trixie)-Paket** bereit und lässt sich zur lokalen Entwicklung zusätzlich direkt mit **Node.js** betreiben.
+SSH Console steht als **Alpine-Linux-3.24-Docker-Image (inkl. GitHub Container Registry / GHCR)** sowie als natives **`.deb`-Paket für Debian, Ubuntu & Derivate** bereit und lässt sich zur lokalen Entwicklung zusätzlich direkt mit **Node.js** betreiben.
 
 ---
 
 ## Option 1: Docker & Docker Compose (Empfohlen für Container)
 
-Das Repository enthält ein **eigenständiges 3-stufiges `Dockerfile`** (baut sowohl das React-Frontend als auch das native Debian-13-Rust-Backend komplett im Container) sowie eine gehärtete **`docker-compose.yml`**.
+Das Repository enthält ein **eigenständiges 3-stufiges `Dockerfile`** auf Basis von **Alpine Linux 3.24** (baut das React-Frontend und das statische Rust-Backend, inkl. eingebautem Healthcheck sowie `PUID`/`PGID`/`TZ`-Unterstützung) und eine schlanke **`docker-compose.yml`**.
 
 ### Fertiges Image aus der GitHub Container Registry (GHCR) ziehen
 
@@ -26,8 +26,11 @@ SSH_CONSOLE_IMAGE=ghcr.io/<owner>/<repo>:latest docker compose up -d
 ### Lokal mit Docker Compose bauen & starten
 
 ```bash
-docker compose up -d --build
+# Optional: eigenen Host-Speicherpfad sowie UID/GID und Zeitzone setzen
+SSH_CONSOLE_STORAGE=/srv/ssh-console PUID=1000 PGID=1000 TZ=Europe/Berlin docker compose up -d --build
 ```
+
+Die mitgelieferte `docker-compose.yml` bindet direkt einen Host-Speicherpfad (`${SSH_CONSOLE_STORAGE:-./data}:/var/lib/ssh-console`) ohne benanntes Docker-Volume ein und verzichtet dank eingebautem Healthcheck und vorkonfiguriertem `ping` vollständig auf `cap_drop`, `cap_add`, `security_opt` oder eigene `healthcheck`-Blöcke.
 
 ### Direkt mit der Docker CLI bauen & starten
 
@@ -38,20 +41,24 @@ docker run -d \
   --name ssh-console \
   --restart unless-stopped \
   -p 3000:3000 \
-  --cap-drop=ALL \
-  --cap-add=NET_RAW \
-  --security-opt no-new-privileges:true \
-  -v ssh-console-data:/var/lib/ssh-console \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Europe/Berlin \
+  -v /pfad/zum/speicher:/var/lib/ssh-console \
   ssh-console:latest
 ```
 
-> **Hinweis:** `--cap-add=NET_RAW` ermöglicht natives ICMP-Ping (`/bin/ping`) im Container. Ohne diese Capability nutzt SSH Console automatisch den TCP-Connect-Ping auf den jeweiligen SSH-Port.
+> **Hinweis:** Über `PUID` und `PGID` übernimmt der Container automatisch Benutzer-ID, Gruppen-ID und Eigentumsrechte für den eingebundenen Host-Storage-Pfad (es wird kein benanntes Docker-Volume benötigt). `TZ` setzt die Zeitzone, und Healthcheck sowie natives ICMP-Ping sind bereits direkt im Container integriert.
 
 ---
 
-## Option 2: Debian-13-(Trixie)-`.deb`-Paket
+## Option 2: Debian-, Ubuntu- & Derivate-`.deb`-Paket
 
-Laden Sie das aktuelle `.deb`-Paket aus den GitHub Releases herunter (automatisch gebaut über `.github/workflows/release-deb.yml`) und installieren Sie es:
+Die bereitgestellten `.deb`-Pakete (automatisch gebaut über `.github/workflows/release-deb.yml`) funktionieren distributionsübergreifend auf **Debian 11/12/13**, **Ubuntu 20.04/22.04/24.04/25.04+**, **Linux Mint**, **Pop!_OS** und **Proxmox VE**:
+- `ssh-console_*_amd64.deb`: statisch gelinktes `x86_64-unknown-linux-musl`-Binary (keine `glibc`-Versionsabhängigkeit).
+- `ssh-console_*_all.deb`: universelles Paket mit Quelldateien, das bei der Installation automatisch lokal kompiliert (für `arm64` / andere Architekturen).
+
+Laden Sie das aktuelle `.deb`-Paket aus den GitHub Releases herunter und installieren Sie es:
 
 ```bash
 sudo apt update
@@ -60,7 +67,7 @@ sudo apt install ./ssh-console_*_amd64.deb
 
 Das Paket führt automatisch folgende Schritte aus:
 1. Installiert das Rust-Binary (`/usr/local/bin/ssh-console`) und das gebaute Web-Frontend (`/opt/ssh-console/dist`).
-2. Installiert die benötigten Systempakete (`openssh-client` inkl. `ssh` & `ssh-keygen`, `iputils-ping`, `curl`, `ca-certificates`).
+2. Installiert die benötigten Systempakete (`openssh-client` inkl. `ssh` & `ssh-keygen`, `iputils-ping`, `curl`, `ca-certificates`, `openssl`, `adduser`).
 3. Legt den dedizierten Systembenutzer `ssh-console` sowie das Datenverzeichnis `/var/lib/ssh-console` (`0700`) an.
 4. Installiert und startet die systemd-Unit `ssh-console.service`.
 
@@ -75,13 +82,12 @@ sudo journalctl -u ssh-console -f
 
 ### `.deb`-Paket lokal bauen
 
-Auf einem Debian-13-System (Trixie) mit Node.js 20+ und Rust 1.85+:
+Auf einem Debian-, Ubuntu- oder Derivat-System mit Node.js 20+ (das Skript baut das Release-Binary automatisch und installiert bei Bedarf eine aktuelle Rust-Toolchain >= 1.85):
 
 ```bash
 npm install --legacy-peer-deps
 npm run build
 cd rust-app
-cargo build --release
 ./debian/build-deb.sh
 ```
 
@@ -112,8 +118,12 @@ npm run build
 
 | Variable | Standard | Beschreibung |
 | --- | --- | --- |
-| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Listen-Adresse und Port (hinter einem Reverse-Proxy idealerweise `127.0.0.1:3000`) |
-| `SSH_CONSOLE_DATA_DIR` | `/var/lib/ssh-console` | Verzeichnis für `ssh-console.sqlite` und `vault.key` |
+| `PUID` | `1000` | *(Docker)* Benutzer-ID (UID), unter der der Prozess läuft und Eigentümer des Storage-Pfads wird |
+| `PGID` | `1000` | *(Docker)* Gruppen-ID (GID), unter der der Prozess läuft und Eigentümer des Storage-Pfads wird |
+| `TZ` | `UTC` | *(Docker)* Zeitzone im Container (z. B. `Europe/Berlin`, `America/New_York`) |
+| `SSH_CONSOLE_STORAGE` | `./data` | *(Docker Compose)* Host-Pfad, der direkt nach `/var/lib/ssh-console` eingebunden wird |
+| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Listen-Adresse und Port (wird im Container automatisch auch für den eingebauten Healthcheck genutzt; hinter einem lokalen Reverse-Proxy idealerweise `127.0.0.1:3000`) |
+| `SSH_CONSOLE_DATA_DIR` | `/var/lib/ssh-console` | Verzeichnis für `ssh-console.sqlite`, `vault.key` und `known_hosts/` |
 | `SSH_CONSOLE_STATIC_DIR` | `/opt/ssh-console/dist` | Verzeichnis mit dem gebauten Frontend |
 | `SSH_CONSOLE_SRC_DIR` | `/opt/ssh-console/rust-src` | Optionales Verzeichnis für den Rust-Quellcode-Export |
 | `RUST_LOG` | `info` | Log-Level (`error`, `warn`, `info`, `debug`) |
@@ -125,13 +135,13 @@ Die mitgelieferte Unit `ssh-console.service` nutzt strenge systemd-Schutzmechani
 - `NoNewPrivileges=yes`, `PrivateTmp=yes`, `ProtectSystem=strict`, `ProtectHome=yes`, `LockPersonality=yes`
 - `ReadWritePaths=/var/lib/ssh-console`
 - `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`
-- `CapabilityBoundingSet=` (leer)
+- `AmbientCapabilities=CAP_NET_RAW` & `CapabilityBoundingSet=CAP_NET_RAW` (ermöglicht natives ICMP-Ping ohne Root-Rechte)
 
 ---
 
 ## Reverse-Proxy-Konfiguration (HTTPS & WebSockets)
 
-> **Wichtig:** Für **WebAuthn-Sicherheitsschlüssel**, **Passkeys**, sichere Session-Cookies und **OIDC-SSO** ist im Produktivbetrieb **HTTPS zwingend erforderlich**. Da die interaktive SSH-Shell WebSockets (`/ws/shell`) verwendet, müssen die Upgrade-Header korrekt weitergeleitet werden.
+> **Wichtig:** Für **WebAuthn-Sicherheitsschlüssel**, **Passkeys**, sichere Session-Cookies, **OIDC-SSO** sowie die **PWA-Installation auf Smartphones (Android/iOS)** ist im Produktivbetrieb **HTTPS zwingend erforderlich**. Da die interaktive SSH-Shell WebSockets (`/ws/shell`) verwendet, müssen die Upgrade-Header korrekt weitergeleitet werden.
 
 ### Nginx-Beispiel
 
@@ -174,7 +184,7 @@ Tragen Sie nach der HTTPS-Einrichtung Ihre öffentliche URL (z. B. `https://ssh.
 
 ## Backup & Wiederherstellung
 
-Alle persistenten Daten liegen in `/var/lib/ssh-console` (bzw. im Docker-Volume `ssh-console-data`):
+Alle persistenten Daten liegen in `/var/lib/ssh-console` (bzw. im eingebundenen Host-Storage-Pfad):
 
 | Datei | Wichtigkeit | Beschreibung |
 | --- | --- | --- |
@@ -182,7 +192,7 @@ Alle persistenten Daten liegen in `/var/lib/ssh-console` (bzw. im Docker-Volume 
 | `vault.key` (`0600`) | **Kritisch** | 256-Bit AES-256-GCM-Masterschlüssel. **Ohne diese Datei können verschlüsselte SSH-Schlüssel, verwaltete CA-Schlüssel sowie hinterlegte Passphrases nicht mehr entschlüsselt werden!** |
 | `known_hosts/` | Empfohlen | Benutzerbezogene SSH-Host-Key-Datenbanken |
 
-### Konsistentes Online-Backup (Debian-Host)
+### Konsistentes Online-Backup (Debian/Ubuntu-Host)
 
 ```bash
 sudo mkdir -p /var/backups/ssh-console

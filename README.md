@@ -36,7 +36,11 @@ Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** p
 - **Privacy, OIDC SSO, 2FA & Passkeys**:
   - **OIDC / OAuth 2.0 SSO (PKCE S256)**: Auto-discovery, optional auto-provisioning, and mandatory anti-lockout connection test before disabling local login.
   - **2FA & Passkeys**: Optional or admin-enforced **TOTP Authenticator Apps** (+ recovery codes), **FIDO2 Hardware Security Keys**, and passwordless **Passkeys** (discoverable WebAuthn).
-- **Bilingual UI (`DE / EN`) & Audit Log**: Instant language switcher and full execution history (`stdout`, `stderr`, exit code, duration, target, key ID, redacted secrets).
+- **Bilingual UI (`DE / EN`), Dark & Light Mode, Mobile PWA & Searchable Dropdowns**:
+  - Instant German/English language switcher and **Light / Dark Mode** theme toggle across every view.
+  - Installable **Progressive Web App (PWA)** for **iPhone, iPad, and Android** with mobile bottom navigation, safe-area support, touch-friendly **SSH-Shell extra-keys toolbar** (`Esc`, `Tab`, `Ctrl+C/D/Z/L`, arrows, `|`, `/`, `-`, `~`), and mobile fullscreen terminal mode.
+  - Free-text **searchable dropdown menus** across the entire application (commands, target servers, certificates, CAs, categories, users, groups, and workflow options).
+  - Full execution history (`stdout`, `stderr`, exit code, duration, target, key ID, redacted secrets).
 
 ---
 
@@ -48,8 +52,12 @@ A multi-stage [`Dockerfile`](./Dockerfile) (Node.js Alpine frontend build → st
 
 #### Pull from GHCR & run with Docker Compose
 
+The included [`docker-compose.yml`](./docker-compose.yml) supports `PUID`, `PGID`, `TZ`, a direct host storage path (no named Docker volume required), and uses the container's built-in healthcheck and ICMP ping without extra `cap_drop`/`cap_add`/`security_opt` flags:
+
 ```bash
 export SSH_CONSOLE_IMAGE="ghcr.io/<owner>/<repo>:latest"
+export SSH_CONSOLE_STORAGE="/path/to/storage"
+export PUID=1000 PGID=1000 TZ="Europe/Berlin"
 docker compose pull
 docker compose up -d
 ```
@@ -67,14 +75,14 @@ docker run -d \
   --name ssh-console \
   --restart unless-stopped \
   -p 3000:3000 \
-  --cap-drop=ALL \
-  --cap-add=NET_RAW \
-  --security-opt no-new-privileges:true \
-  -v ssh-console-data:/var/lib/ssh-console \
+  -e PUID=1000 \
+  -e PGID=1000 \
+  -e TZ=Europe/Berlin \
+  -v /path/to/storage:/var/lib/ssh-console \
   ghcr.io/<owner>/<repo>:latest
 ```
 
-> **Note:** `--cap-add=NET_RAW` enables native ICMP ping (`/bin/ping`). Without it, SSH Console automatically falls back to TCP reachability checks.
+> **Note:** `PUID` and `PGID` automatically configure the runtime user/group and ownership of the mounted host storage directory (no named Docker volume required). `TZ` configures the container timezone, and both the HTTP healthcheck and native ICMP ping work out of the box.
 
 Open `http://<server-ip>:3000` in your browser to complete the one-time initial administrator setup.
 
@@ -243,19 +251,23 @@ curl -H "X-API-Key: sshc_YOUR_API_KEY" \
 
 ## Configuration & Data Storage
 
-### Production (Docker & Debian `.deb` / Rust backend)
+### Production (Alpine Linux Docker & Debian/Ubuntu `.deb` / Rust backend)
 
-Environment variables (configured via `docker-compose.yml` or `/etc/default/ssh-console`):
+Environment variables (configured via `docker-compose.yml`, `docker run -e`, or `/etc/default/ssh-console`):
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Listen address and port |
+| `PUID` | `1000` | *(Docker)* Runtime user ID for the server process and ownership of the mounted storage directory |
+| `PGID` | `1000` | *(Docker)* Runtime group ID for the server process and ownership of the mounted storage directory |
+| `TZ` | `UTC` | *(Docker)* Container timezone (e.g. `Europe/Berlin`, applied via `tzdata`) |
+| `SSH_CONSOLE_STORAGE` | `./data` | *(Docker Compose)* Host directory bind-mounted to `/var/lib/ssh-console` (no named Docker volume needed) |
+| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Listen address and port (also used automatically by the built-in Docker healthcheck) |
 | `SSH_CONSOLE_DATA_DIR` | `/var/lib/ssh-console` | Persistent directory for SQLite DB, vault key, and `known_hosts` |
 | `SSH_CONSOLE_STATIC_DIR` | `/opt/ssh-console/dist` | Directory containing the built frontend assets |
 | `RUST_LOG` | `info` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 
-Persistent files in `/var/lib/ssh-console`:
-- `ssh-console.sqlite` — SQLite (WAL mode) storing users, custom user groups & permissions, sessions, hashed API keys, SSH commands/workflows, servers, certificates & auto-renewal configs, managed SSH CAs (encrypted private keys & passphrases), background jobs, SSO/2FA settings, and audit logs.
+Persistent files in `/var/lib/ssh-console` (or your mounted host storage path):
+- `ssh-console.sqlite` — SQLite (WAL mode; optional MariaDB/MySQL migration supported in **Admin → Database**) storing users, custom user groups & permissions, sessions, hashed API keys, SSH commands/workflows, servers, certificates & auto-renewal configs, managed SSH CAs (encrypted private keys & passphrases), background jobs, SSO/2FA settings, and audit logs.
 - `vault.key` (`0600`) — 256-bit AES-256-GCM master key used to encrypt stored SSH private keys, managed CA private keys, stored key/CA passphrases, TOTP secrets, and OIDC client secrets.
 - `known_hosts` (`0600`) — Persistent per-user OpenSSH host-key registry for `StrictHostKeyChecking=accept-new`.
 

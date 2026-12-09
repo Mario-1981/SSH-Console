@@ -46,7 +46,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     && strip /build/target/release/ssh-console
 
 # ==============================================================================
-# Stage 3: Minimal Hardened Runtime Image (Alpine Linux 3.24)
+# Stage 3: Minimal Runtime Image (Alpine Linux 3.24) with PUID/PGID/TZ Support
 # ==============================================================================
 FROM alpine:3.24 AS runtime
 
@@ -62,21 +62,25 @@ RUN apk add --no-cache \
     openssl \
     ca-certificates \
     tini \
-    && addgroup -S ssh-console \
-    && adduser -S -D -H -h /var/lib/ssh-console -s /sbin/nologin -G ssh-console ssh-console \
-    && mkdir -p /var/lib/ssh-console /opt/ssh-console/dist \
-    && chown -R ssh-console:ssh-console /var/lib/ssh-console /opt/ssh-console \
-    && chmod 0700 /var/lib/ssh-console
+    su-exec \
+    tzdata \
+    && PING_BIN="$(command -v ping || true)" \
+    && if [ -n "${PING_BIN}" ]; then chmod 4755 "${PING_BIN}"; fi \
+    && mkdir -p /var/lib/ssh-console /opt/ssh-console/dist
 
 COPY --from=rust-builder --chown=root:root /build/target/release/ssh-console /usr/local/bin/ssh-console
-COPY --from=frontend-builder --chown=ssh-console:ssh-console /app/dist /opt/ssh-console/dist
+COPY --from=frontend-builder --chown=root:root /app/dist /opt/ssh-console/dist
+COPY --chown=root:root rust-app/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
 
-RUN chmod 0755 /usr/local/bin/ssh-console
+RUN chmod 0755 /usr/local/bin/ssh-console /usr/local/bin/docker-entrypoint.sh \
+    && chmod -R a+rX /opt/ssh-console
 
-USER ssh-console
 WORKDIR /opt/ssh-console
 
-ENV SSH_CONSOLE_BIND=0.0.0.0:3000 \
+ENV PUID=1000 \
+    PGID=1000 \
+    TZ=UTC \
+    SSH_CONSOLE_BIND=0.0.0.0:3000 \
     SSH_CONSOLE_DATA_DIR=/var/lib/ssh-console \
     SSH_CONSOLE_STATIC_DIR=/opt/ssh-console/dist \
     SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt \
@@ -84,9 +88,8 @@ ENV SSH_CONSOLE_BIND=0.0.0.0:3000 \
     RUST_LOG=info
 
 EXPOSE 3000
-VOLUME ["/var/lib/ssh-console"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:3000/api/status >/dev/null || exit 1
+  CMD sh -c 'PORT="${SSH_CONSOLE_BIND##*:}"; curl -fsS "http://127.0.0.1:${PORT:-3000}/api/status" >/dev/null || exit 1'
 
-ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/ssh-console"]
+ENTRYPOINT ["/sbin/tini", "--", "/usr/local/bin/docker-entrypoint.sh"]

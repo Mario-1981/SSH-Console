@@ -11,26 +11,14 @@ services:
     ports:
       - "${SSH_CONSOLE_PORT:-3000}:3000"
     environment:
+      PUID: "${PUID:-1000}"
+      PGID: "${PGID:-1000}"
+      TZ: "${TZ:-Europe/Berlin}"
       SSH_CONSOLE_BIND: "0.0.0.0:3000"
       SSH_CONSOLE_DATA_DIR: "/var/lib/ssh-console"
       SSH_CONSOLE_STATIC_DIR: "/opt/ssh-console/dist"
       RUST_LOG: "${RUST_LOG:-info}"
     volumes:
-      - ssh-console-data:/var/lib/ssh-console
-    cap_drop:
-      - ALL
-    cap_add:
-      # Ermöglicht natives ICMP-Ping (/bin/ping); ohne NET_RAW erfolgt automatischer TCP-Ping-Fallback
-      - NET_RAW
-    security_opt:
-      - no-new-privileges:true
-    healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/status"]
-      interval: 30s
-      timeout: 5s
-      retries: 3
-      start_period: 10s
-
-volumes:
-  ssh-console-data:
-    name: ssh-console-data
+      # Einfacher Host-Storage-Pfad (kein benanntes Docker-Volume erforderlich),
+      # z. B. /srv/ssh-console/data:/var/lib/ssh-console oder via SSH_CONSOLE_STORAGE=...
+      - "${SSH_CONSOLE_STORAGE:-./data}:/var/lib/ssh-console"

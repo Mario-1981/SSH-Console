@@ -37,9 +37,12 @@ alt_url: /en/overview.html
 - **Befehle, JSON-Workflows, Hintergrund-Jobs & Multi-Tab-SSH-Shell**
   - Einzelbefehle, lineare Befehlsketten (`sleep`, `&&` / `;`) und komplexe **JSON-Workflows** (Laufzeit-Variablen inkl. maskierter Geheimnisse, `if`/`else`, `loop`, Ausgabefilter und Tabellen-/JSON-/Vorlagen-Ausgabe).
   - Parallele Sammelausführung direkt aus dem Dashboard sowie **Hintergrund-Jobs** für länger laufende Aufträge mit Fortschrittsverfolgung.
-  - Interaktive Multi-Tab-PTY-SSH-Shell (`xterm.js` über WebSockets) für gespeicherte Server oder Ad-hoc-IPs.
-- **Zweisprachige Oberfläche (`DE / EN`)**
-  - Sofortige Sprachumschaltung auf jeder Ansicht.
+  - Interaktive Multi-Tab-PTY-SSH-Shell (`xterm.js` über WebSockets) für gespeicherte Server oder Ad-hoc-IPs – inkl. Touch-Zusatztastenleiste (`ESC`, `TAB`, `CTRL`, Pfeiltasten, `|`, `/`, `~`, `Ctrl+C`/`D`/`Z`/`L`) auf Mobilgeräten.
+- **Moderne Oberfläche: Light & Dark Mode, durchsuchbare Menüs, Mobile PWA & `DE / EN`**
+  - Umschaltbares helles und dunkles Design (**Light & Dark Mode**) sowie durchsuchbare Freitext-Ausklappmenüs für Server, Befehle, Zertifikate und Einstellungen.
+  - Installierbare **Progressive Web App (PWA)** für **iPhone, iPad und Android** (Homescreen-App mit Vollbildmodus, responsiver Navigation, Safe-Area-Unterstützung und Installations-Assistent).
+  - Sofortige zweisprachige Umschaltung (`DE / EN`) auf jeder Ansicht.
+  - Veröffentlicht unter der **MIT-Lizenz**.
 
 ---
 
@@ -47,10 +50,10 @@ alt_url: /en/overview.html
 
 SSH Console besteht aus **einem gemeinsamen React-/TypeScript-Frontend** und **zwei funktionsgleichen Backends**:
 
-| Komponente | Produktions-Backend (Debian 13 / Docker) | Entwicklungs-Backend (Node.js) |
+| Komponente | Produktions-Backend (Alpine-Docker / Debian & Ubuntu) | Entwicklungs-Backend (Node.js) |
 | --- | --- | --- |
 | **Laufzeitumgebung** | Natives Rust (`Axum` + `Tokio`) | Node.js 20+ (`Express` + `tsx`) |
-| **Datenbank** | SQLite (`WAL`-Modus) unter `/var/lib/ssh-console/ssh-console.sqlite` | Lokaler JSON-Speicher unter `data/trixiessh.json` |
+| **Datenbank** | SQLite (`WAL`-Modus) unter `/var/lib/ssh-console/ssh-console.sqlite` (optional Migration auf MariaDB / MySQL in den Admin-Einstellungen) | Lokaler JSON-Speicher unter `data/trixiessh.json` |
 | **Geheimnis-Vault** | AES-256-GCM mit 256-Bit `/var/lib/ssh-console/vault.key` (`0600`) | AES-256-GCM mit `data/master.key` (`0600`) oder `TRIXIESSH_MASTER_KEY` |
 | **Passwort-Hashing** | Argon2id (zufälliges Salt pro Benutzer) | `scrypt` (zufälliges Salt pro Benutzer) |
 | **SSH- & CA-Engine** | Nativer OpenSSH-Client (`/usr/bin/ssh`, `ssh-keygen`) + PTY-WebSocket-Bridge | Nativer OpenSSH-Client (`ssh`, `ssh-keygen`) + PTY-WebSocket-Bridge |
