@@ -1,6 +1,29 @@
 #!/bin/sh
 set -e
 
+if [ "${1:-}" = "--healthcheck" ]; then
+  BIND="$(printf '%s' "${SSH_CONSOLE_BIND:-${TRIXIESSH_BIND:-}}" | tr -d '[:space:]"'\''')"
+  if [ -n "${BIND}" ]; then
+    case "${BIND}" in
+      *:*)
+        HC_HOST="${BIND%:*}"
+        HC_PORT="${BIND##*:}"
+        ;;
+      *)
+        HC_HOST="127.0.0.1"
+        HC_PORT="${BIND}"
+        ;;
+    esac
+  else
+    HC_HOST="$(printf '%s' "${SSH_CONSOLE_HOST:-127.0.0.1}" | tr -d '[:space:]"'\''')"
+    HC_PORT="$(printf '%s' "${SSH_CONSOLE_PORT:-${PORT:-3000}}" | tr -d '[:space:]"'\''')"
+  fi
+  case "${HC_HOST}" in
+    ""|"0.0.0.0"|"[::]"|"::") HC_HOST="127.0.0.1" ;;
+  esac
+  exec curl -fsS "http://${HC_HOST}:${HC_PORT:-3000}/api/status" -o /dev/null
+fi
+
 DATA_DIR="${SSH_CONSOLE_DATA_DIR:-/var/lib/ssh-console}"
 PUID="${PUID:-1000}"
 PGID="${PGID:-1000}"

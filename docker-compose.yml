@@ -8,13 +8,16 @@ services:
       dockerfile: Dockerfile
     container_name: ssh-console
     restart: unless-stopped
+    # Für network_mode: host einfach `ports:` entfernen, `network_mode: host` setzen
+    # und SSH_CONSOLE_PORT (z. B. 8080) oder SSH_CONSOLE_BIND (z. B. 0.0.0.0:8080) angeben.
     ports:
-      - "${SSH_CONSOLE_PORT:-3000}:3000"
+      - "${SSH_CONSOLE_PORT:-3000}:${SSH_CONSOLE_PORT:-3000}"
     environment:
       PUID: "${PUID:-1000}"
       PGID: "${PGID:-1000}"
       TZ: "${TZ:-Europe/Berlin}"
-      SSH_CONSOLE_BIND: "0.0.0.0:3000"
+      SSH_CONSOLE_PORT: "${SSH_CONSOLE_PORT:-3000}"
+      SSH_CONSOLE_BIND: "${SSH_CONSOLE_BIND:-}"
       SSH_CONSOLE_DATA_DIR: "/var/lib/ssh-console"
       SSH_CONSOLE_STATIC_DIR: "/opt/ssh-console/dist"
       RUST_LOG: "${RUST_LOG:-info}"

@@ -122,7 +122,9 @@ npm run build
 | `PGID` | `1000` | *(Docker)* Group ID (GID) running the service and owning the storage path |
 | `TZ` | `UTC` | *(Docker)* Container timezone (e.g. `Europe/Berlin`, `America/New_York`) |
 | `SSH_CONSOLE_STORAGE` | `./data` | *(Docker Compose)* Host directory bind-mounted directly to `/var/lib/ssh-console` |
-| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Listen address and port (also used automatically by the container's built-in healthcheck; set to `127.0.0.1:3000` behind a local reverse proxy) |
+| `SSH_CONSOLE_PORT` | `3000` | Listen port (also accepts `PORT`; works in Docker, `network_mode: host`, Compose port mapping, and the built-in healthcheck) |
+| `SSH_CONSOLE_HOST` | `0.0.0.0` | Optional bind IP/host combined with `SSH_CONSOLE_PORT` |
+| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Full listen address and port (e.g. `0.0.0.0:8080` or `127.0.0.1:8080`; overrides `SSH_CONSOLE_HOST`/`SSH_CONSOLE_PORT` and is used by the built-in healthcheck) |
 | `SSH_CONSOLE_DATA_DIR` | `/var/lib/ssh-console` | Directory for `ssh-console.sqlite`, `vault.key`, and `known_hosts/` |
 | `SSH_CONSOLE_STATIC_DIR` | `/opt/ssh-console/dist` | Directory containing the built frontend assets |
 | `SSH_CONSOLE_SRC_DIR` | `/opt/ssh-console/rust-src` | Optional Rust source bundle directory |

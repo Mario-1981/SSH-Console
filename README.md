@@ -261,7 +261,9 @@ Environment variables (configured via `docker-compose.yml`, `docker run -e`, or 
 | `PGID` | `1000` | *(Docker)* Runtime group ID for the server process and ownership of the mounted storage directory |
 | `TZ` | `UTC` | *(Docker)* Container timezone (e.g. `Europe/Berlin`, applied via `tzdata`) |
 | `SSH_CONSOLE_STORAGE` | `./data` | *(Docker Compose)* Host directory bind-mounted to `/var/lib/ssh-console` (no named Docker volume needed) |
-| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Listen address and port (also used automatically by the built-in Docker healthcheck) |
+| `SSH_CONSOLE_PORT` | `3000` | Listen port (also supports `PORT`; automatically used by both Docker Compose port mapping and the built-in healthcheck, ideal for `network_mode: host`) |
+| `SSH_CONSOLE_HOST` | `0.0.0.0` | Optional bind IP/host combined with `SSH_CONSOLE_PORT` (ignored if `SSH_CONSOLE_BIND` specifies a host) |
+| `SSH_CONSOLE_BIND` | `0.0.0.0:3000` | Full listen address and port (e.g. `0.0.0.0:8080` or `127.0.0.1:8080`; overrides `SSH_CONSOLE_HOST`/`SSH_CONSOLE_PORT` and is used by the built-in healthcheck) |
 | `SSH_CONSOLE_DATA_DIR` | `/var/lib/ssh-console` | Persistent directory for SQLite DB, vault key, and `known_hosts` |
 | `SSH_CONSOLE_STATIC_DIR` | `/opt/ssh-console/dist` | Directory containing the built frontend assets |
 | `RUST_LOG` | `info` | Log verbosity (`debug`, `info`, `warn`, `error`) |

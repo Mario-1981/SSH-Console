@@ -7189,19 +7189,53 @@ async fn main() {
         .layer(middleware::from_fn(security_headers_middleware))
         .with_state(state);
 
-    let bind = std::env::var("SSH_CONSOLE_BIND")
-        .or_else(|_| std::env::var("TRIXIESSH_BIND"))
-        .unwrap_or_else(|_| "0.0.0.0:3000".into());
-    let addr: SocketAddr = bind.parse().expect("Ungültige Bind-Adresse");
+    let bind = resolve_bind_addr();
+    let addr: SocketAddr = bind
+        .parse()
+        .unwrap_or_else(|e| panic!("Ungültige Bind-Adresse '{bind}': {e}"));
     tracing::info!("SSH Console Rust-Server aktiv auf http://{addr}");
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await
-        .expect("TCP-Listener konnte nicht gebunden werden");
+        .unwrap_or_else(|e| panic!("TCP-Listener auf {addr} konnte nicht gebunden werden: {e}"));
     axum::serve(listener, app)
         .with_graceful_shutdown(shutdown_signal())
         .await
         .expect("HTTP-Server unerwartet beendet");
+}
+
+fn resolve_bind_addr() -> String {
+    let clean = |key: &str| -> Option<String> {
+        std::env::var(key).ok().and_then(|v| {
+            let trimmed = v
+                .trim()
+                .trim_matches(|c| c == '"' || c == '\'')
+                .trim()
+                .to_string();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        })
+    };
+
+    let host = clean("SSH_CONSOLE_HOST").unwrap_or_else(|| "0.0.0.0".to_string());
+
+    if let Some(raw_bind) = clean("SSH_CONSOLE_BIND").or_else(|| clean("TRIXIESSH_BIND")) {
+        if let Some(port_only) = raw_bind.strip_prefix(':') {
+            return format!("{host}:{port_only}");
+        }
+        if raw_bind.chars().all(|c| c.is_ascii_digit()) {
+            return format!("{host}:{raw_bind}");
+        }
+        return raw_bind;
+    }
+
+    let port = clean("SSH_CONSOLE_PORT")
+        .or_else(|| clean("PORT"))
+        .unwrap_or_else(|| "3000".to_string());
+    format!("{host}:{port}")
 }
 
 async fn security_headers_middleware(req: AxumRequest, next: Next) -> Response {
