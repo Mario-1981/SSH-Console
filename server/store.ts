@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import net from 'node:net';
 import path from 'node:path';
 import type { ParsedCertMetadata } from './opensshCert.ts';
 import { parseAndValidateWorkflow } from '../src/workflowEngine.ts';
@@ -387,6 +388,104 @@ export interface ServerCategory {
   createdAt: string;
 }
 
+export interface JumpHost {
+  ipAddress: string;
+  port: number;
+  sshUser: string;
+  label?: string;
+  serverId?: string;
+}
+
+export const MAX_JUMP_HOSTS = 10;
+const JUMP_SSH_USER_RE = /^[a-z_][a-z0-9_.-]{0,31}$/i;
+
+export function hasJumpHosts(server?: { jumpHosts?: JumpHost[] } | null): boolean {
+  return Boolean(server && Array.isArray(server.jumpHosts) && server.jumpHosts.length > 0);
+}
+
+export function normalizeJumpHosts(
+  input: unknown,
+  options?: { strict?: boolean; defaultSshUser?: string }
+): JumpHost[] {
+  const strict = Boolean(options?.strict);
+  const fallbackUser =
+    options?.defaultSshUser && JUMP_SSH_USER_RE.test(options.defaultSshUser.trim())
+      ? options.defaultSshUser.trim()
+      : 'root';
+
+  if (input === undefined || input === null) return [];
+  if (!Array.isArray(input)) {
+    if (strict) {
+      throw new Error('Ungültige Jumphost-Liste.');
+    }
+    return [];
+  }
+  if (strict && input.length > MAX_JUMP_HOSTS) {
+    throw new Error(`Maximal ${MAX_JUMP_HOSTS} Jumphosts in einer Kette erlaubt.`);
+  }
+
+  const result: JumpHost[] = [];
+  for (let idx = 0; idx < input.length; idx++) {
+    const raw = input[idx];
+    if (!raw || typeof raw !== 'object') {
+      if (strict) {
+        throw new Error(`Jumphost #${idx + 1}: Ungültiger Eintrag.`);
+      }
+      continue;
+    }
+    const obj = raw as Record<string, unknown>;
+    const ip = typeof obj.ipAddress === 'string' ? obj.ipAddress.trim() : '';
+    if (!ip || net.isIP(ip) === 0) {
+      if (strict) {
+        throw new Error(
+          `Jumphost #${idx + 1}: Bitte eine gültige IPv4- oder IPv6-Adresse angeben.`
+        );
+      }
+      continue;
+    }
+
+    const rawPort = obj.port === undefined || obj.port === null || obj.port === '' ? 22 : Number(obj.port);
+    if (!Number.isFinite(rawPort) || !Number.isInteger(rawPort) || rawPort < 1 || rawPort > 65535) {
+      if (strict) {
+        throw new Error(`Jumphost #${idx + 1} (${ip}): Port muss zwischen 1 und 65535 liegen.`);
+      }
+      continue;
+    }
+
+    const rawUser =
+      typeof obj.sshUser === 'string' && obj.sshUser.trim() ? obj.sshUser.trim() : fallbackUser;
+    if (!JUMP_SSH_USER_RE.test(rawUser)) {
+      if (strict) {
+        throw new Error(
+          `Jumphost #${idx + 1} (${ip}): Ungültiger SSH-Benutzername "${rawUser}" (erlaubt: a-z, 0-9, ., _, -).`
+        );
+      }
+      continue;
+    }
+
+    const label =
+      typeof obj.label === 'string' && obj.label.trim()
+        ? obj.label.trim().replace(/[\r\n\0]/g, '').slice(0, 80)
+        : undefined;
+    const serverId =
+      typeof obj.serverId === 'string' && obj.serverId.trim()
+        ? obj.serverId.trim().slice(0, 64)
+        : undefined;
+
+    result.push({
+      ipAddress: ip,
+      port: rawPort,
+      sshUser: rawUser,
+      ...(label ? { label } : {}),
+      ...(serverId ? { serverId } : {}),
+    });
+
+    if (result.length >= MAX_JUMP_HOSTS) break;
+  }
+
+  return result;
+}
+
 export interface UserServer {
   id: string;
   userId: string;
@@ -399,6 +498,7 @@ export interface UserServer {
   sshUser: string;
   notes: string;
   categories: string[];
+  jumpHosts: JumpHost[];
   pingEnabled: boolean;
   ignoreHostKey: boolean;
   lastOnlineAt?: string | null;
@@ -864,18 +964,25 @@ class Store {
         sharedWithUserIds: Array.isArray(c.sharedWithUserIds) ? c.sharedWithUserIds : [],
       }));
 
-      const migratedServers: UserServer[] = (parsed.servers ?? []).map((s) => ({
-        ...s,
-        ownerUsername: s.ownerUsername || idToUsername.get(s.userId) || '',
-        bmcIpAddress: typeof s.bmcIpAddress === 'string' ? s.bmcIpAddress.trim() : '',
-        bmcIpAddress2: typeof s.bmcIpAddress2 === 'string' ? s.bmcIpAddress2.trim() : '',
-        categories: normalizeServerCategories((s as Partial<UserServer>).categories),
-        pingEnabled: typeof s.pingEnabled === 'boolean' ? s.pingEnabled : true,
-        ignoreHostKey: Boolean(s.ignoreHostKey),
-        lastOnlineAt: typeof s.lastOnlineAt === 'string' ? s.lastOnlineAt : null,
-        sharedWithAll: Boolean(s.sharedWithAll),
-        sharedWithUserIds: Array.isArray(s.sharedWithUserIds) ? s.sharedWithUserIds : [],
-      }));
+      const migratedServers: UserServer[] = (parsed.servers ?? []).map((s) => {
+        const jumpHosts = normalizeJumpHosts((s as Partial<UserServer>).jumpHosts, {
+          strict: false,
+          defaultSshUser: s.sshUser || 'root',
+        });
+        return {
+          ...s,
+          ownerUsername: s.ownerUsername || idToUsername.get(s.userId) || '',
+          bmcIpAddress: typeof s.bmcIpAddress === 'string' ? s.bmcIpAddress.trim() : '',
+          bmcIpAddress2: typeof s.bmcIpAddress2 === 'string' ? s.bmcIpAddress2.trim() : '',
+          categories: normalizeServerCategories((s as Partial<UserServer>).categories),
+          jumpHosts,
+          pingEnabled: jumpHosts.length > 0 ? false : typeof s.pingEnabled === 'boolean' ? s.pingEnabled : true,
+          ignoreHostKey: Boolean(s.ignoreHostKey),
+          lastOnlineAt: jumpHosts.length > 0 ? null : typeof s.lastOnlineAt === 'string' ? s.lastOnlineAt : null,
+          sharedWithAll: Boolean(s.sharedWithAll),
+          sharedWithUserIds: Array.isArray(s.sharedWithUserIds) ? s.sharedWithUserIds : [],
+        };
+      });
 
       const migratedServerCategories: ServerCategory[] = Array.isArray(parsed.serverCategories)
         ? parsed.serverCategories
@@ -1099,6 +1206,7 @@ class Store {
 
   shouldPingServer(server: UserServer): boolean {
     if (!this.db.settings.pingAllowed) return false;
+    if (hasJumpHosts(server)) return false;
     if (server.pingEnabled === false) return false;
     const owner = this.db.users.find((u) => u.id === server.userId && u.active);
     if (owner && owner.pingEnabled !== false) return true;
@@ -2289,6 +2397,7 @@ class Store {
     sshUser: string;
     notes: string;
     categories?: string[];
+    jumpHosts?: JumpHost[];
     pingEnabled?: boolean;
     ignoreHostKey?: boolean;
     sharedWithAll?: boolean;
@@ -2299,6 +2408,12 @@ class Store {
       ? []
       : this.normalizeSharedUserIds(params.userId, params.sharedWithUserIds ?? []);
     const categories = normalizeServerCategories(params.categories);
+    const jumpHosts = normalizeJumpHosts(params.jumpHosts, {
+      strict: true,
+      defaultSshUser: params.sshUser.trim() || 'root',
+    });
+    const effectivePingEnabled =
+      jumpHosts.length > 0 ? false : params.pingEnabled !== undefined ? Boolean(params.pingEnabled) : true;
     this.ensureUserCategoriesExist(params.userId, categories);
     const server: UserServer = {
       id: crypto.randomUUID(),
@@ -2312,7 +2427,8 @@ class Store {
       sshUser: params.sshUser.trim() || 'root',
       notes: params.notes.trim(),
       categories,
-      pingEnabled: params.pingEnabled !== undefined ? Boolean(params.pingEnabled) : true,
+      jumpHosts,
+      pingEnabled: effectivePingEnabled,
       ignoreHostKey: Boolean(params.ignoreHostKey),
       lastOnlineAt: null,
       sharedWithAll,
@@ -2336,6 +2452,7 @@ class Store {
       sshUser?: string;
       notes?: string;
       categories?: string[];
+      jumpHosts?: JumpHost[];
       pingEnabled?: boolean;
       ignoreHostKey?: boolean;
     }
@@ -2345,6 +2462,16 @@ class Store {
     if (srv.userId !== ownerUserId) {
       throw new Error('Sie können nur selbst angelegte Server (IPs) bearbeiten.');
     }
+    const nextSshUser = patch.sshUser !== undefined ? patch.sshUser.trim() || 'root' : srv.sshUser;
+    const nextJumpHosts =
+      patch.jumpHosts !== undefined
+        ? normalizeJumpHosts(patch.jumpHosts, { strict: true, defaultSshUser: nextSshUser })
+        : srv.jumpHosts ?? [];
+
+    if (nextJumpHosts.length > 0 && patch.pingEnabled === true) {
+      throw new Error('Ping kann für Server über einen Jumphost nicht aktiviert werden.');
+    }
+
     if (patch.ipAddress !== undefined) {
       const nextIp = patch.ipAddress.trim();
       if (nextIp !== srv.ipAddress) {
@@ -2358,13 +2485,21 @@ class Store {
     if (patch.port !== undefined) {
       srv.port = Math.min(65535, Math.max(1, Number(patch.port) || 22));
     }
-    if (patch.sshUser !== undefined) srv.sshUser = patch.sshUser.trim() || 'root';
+    if (patch.sshUser !== undefined) srv.sshUser = nextSshUser;
     if (patch.notes !== undefined) srv.notes = patch.notes.trim();
     if (patch.categories !== undefined) {
       srv.categories = normalizeServerCategories(patch.categories);
       this.ensureUserCategoriesExist(ownerUserId, srv.categories);
     }
-    if (patch.pingEnabled !== undefined) srv.pingEnabled = Boolean(patch.pingEnabled);
+    if (patch.jumpHosts !== undefined) {
+      srv.jumpHosts = nextJumpHosts;
+    }
+    if (nextJumpHosts.length > 0) {
+      srv.pingEnabled = false;
+      srv.lastOnlineAt = null;
+    } else if (patch.pingEnabled !== undefined) {
+      srv.pingEnabled = Boolean(patch.pingEnabled);
+    }
     if (patch.ignoreHostKey !== undefined) srv.ignoreHostKey = Boolean(patch.ignoreHostKey);
     this.save();
     return srv;
@@ -2449,7 +2584,7 @@ class Store {
 
     for (const srv of targets) {
       if (params.pingEnabled !== undefined) {
-        srv.pingEnabled = Boolean(params.pingEnabled);
+        srv.pingEnabled = hasJumpHosts(srv) ? false : Boolean(params.pingEnabled);
       }
       if (params.ignoreHostKey !== undefined) {
         srv.ignoreHostKey = Boolean(params.ignoreHostKey);

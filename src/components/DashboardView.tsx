@@ -26,11 +26,17 @@ import {
   Trash2,
   Loader2,
   Bell,
+  Route,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { SearchableCommandSelect } from './SearchableCommandSelect';
 import { SearchableSelect } from './SearchableSelect';
+import {
+  formatJumpChainCompact,
+  formatJumpChainFull,
+  hasJumpHosts,
+} from './JumpHostChainEditor';
 import {
   parseAndValidateWorkflow,
   resolveWorkflowRuntimeVars,
@@ -373,7 +379,14 @@ export function DashboardView({
     let offline = 0;
     let pending = 0;
     let autoPingOff = 0;
+    let viaJumpHost = 0;
+    let direct = 0;
     for (const srv of servers) {
+      if (hasJumpHosts(srv)) {
+        viaJumpHost++;
+        continue;
+      }
+      direct++;
       if (!effectivePingActive || srv.pingEnabled === false) {
         autoPingOff++;
       }
@@ -382,7 +395,7 @@ export function DashboardView({
       else if (st.online) online++;
       else offline++;
     }
-    return { total: servers.length, online, offline, pending, disabled: autoPingOff };
+    return { total: servers.length, direct, viaJumpHost, online, offline, pending, disabled: autoPingOff };
   }, [servers, statuses, effectivePingActive]);
 
   const { availableCategories, uncategorizedCount } = useMemo(() => {
@@ -443,9 +456,10 @@ export function DashboardView({
     const q = search.trim().toLowerCase();
     const selectedLower = selectedCategories.map((c) => c.toLowerCase());
     return servers.filter((srv) => {
-      const st = statuses[srv.id];
-      if (statusFilter === 'online' && !st?.online) return false;
-      if (statusFilter === 'offline' && (!st || st.online)) return false;
+      const viaJump = hasJumpHosts(srv);
+      const st = viaJump ? undefined : statuses[srv.id];
+      if (statusFilter === 'online' && (viaJump || !st?.online)) return false;
+      if (statusFilter === 'offline' && (viaJump || !st || st.online)) return false;
 
       const cats = srv.categories ?? [];
       if (selectedLower.length > 0 || includeUncategorized) {
@@ -469,7 +483,13 @@ export function DashboardView({
         (srv.bmcIpAddress2 || '').toLowerCase().includes(q) ||
         srv.sshUser.toLowerCase().includes(q) ||
         srv.notes.toLowerCase().includes(q) ||
-        cats.some((c) => c.toLowerCase().includes(q))
+        cats.some((c) => c.toLowerCase().includes(q)) ||
+        (srv.jumpHosts ?? []).some(
+          (h) =>
+            h.ipAddress.toLowerCase().includes(q) ||
+            (h.label || '').toLowerCase().includes(q) ||
+            h.sshUser.toLowerCase().includes(q)
+        )
       );
     });
   }, [
@@ -541,6 +561,8 @@ export function DashboardView({
   }
 
   async function handleManualPingOne(serverId: string) {
+    const target = servers.find((s) => s.id === serverId);
+    if (target && hasJumpHosts(target)) return;
     setError(null);
     setPingingServerId(serverId);
     try {
@@ -657,6 +679,7 @@ export function DashboardView({
   }
 
   async function handleToggleServerPing(srv: UserServer) {
+    if (hasJumpHosts(srv)) return;
     setError(null);
     setTogglingServerPingId(srv.id);
     try {
@@ -705,7 +728,7 @@ export function DashboardView({
 
   function selectOnlineOnly() {
     const ids = filteredServers
-      .filter((s) => Boolean(statuses[s.id]?.online))
+      .filter((s) => !hasJumpHosts(s) && Boolean(statuses[s.id]?.online))
       .map((s) => s.id);
     setSelectedIds(ids);
   }
@@ -848,11 +871,18 @@ export function DashboardView({
         <button
           type="button"
           onClick={handleManualPingAll}
-          disabled={pingingAll || servers.length === 0}
-          title={tr(
-            'Alle sichtbaren Ziel-IPs jetzt manuell anpingen (auch bei deaktiviertem Auto-Ping)',
-            'Manually ping all target IPs now (works even when auto-ping is disabled)'
-          )}
+          disabled={pingingAll || counts.direct === 0}
+          title={
+            counts.direct === 0
+              ? tr(
+                  'Keine direkt erreichbaren Ziel-IPs vorhanden (Jumphost-Clients werden nicht angepingt)',
+                  'No directly reachable target IPs (jump host clients are never pinged)'
+                )
+              : tr(
+                  'Alle direkten Ziel-IPs jetzt manuell anpingen (Jumphost-Clients werden übersprungen)',
+                  'Manually ping all direct target IPs now (jump host clients are skipped)'
+                )
+          }
           className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-300 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800/60 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0"
         >
           <RefreshCw className={`w-3.5 h-3.5 ${pingingAll ? 'animate-spin' : ''}`} />
@@ -875,6 +905,14 @@ export function DashboardView({
           <p className="mt-1 font-display text-2xl font-bold text-slate-900 dark:text-slate-100 tabular-nums">
             {counts.total}
           </p>
+          {counts.viaJumpHost > 0 && (
+            <p className="text-xs text-blue-700 dark:text-blue-400 mt-0.5 tabular-nums">
+              {tr(
+                `${counts.viaJumpHost} über Jumphost (kein Ping)`,
+                `${counts.viaJumpHost} via jump host (no ping)`
+              )}
+            </p>
+          )}
           {counts.disabled > 0 && (
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 tabular-nums">
               {tr(`${counts.disabled} ohne Auto-Ping`, `${counts.disabled} auto-ping off`)}
@@ -1877,6 +1915,18 @@ export function DashboardView({
                         <p className="text-xs font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
                           {srv.sshUser}@{srv.ipAddress}:{srv.port}
                         </p>
+                        {hasJumpHosts(srv) && (
+                          <p
+                            className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 text-[11px] font-mono text-blue-800 dark:text-blue-300 max-w-xs truncate"
+                            title={tr(
+                              `Jumphost-Kette: ${formatJumpChainFull(srv.jumpHosts)} → ${srv.ipAddress}:${srv.port}`,
+                              `Jump host chain: ${formatJumpChainFull(srv.jumpHosts)} → ${srv.ipAddress}:${srv.port}`
+                            )}
+                          >
+                            <Route className="w-3 h-3 shrink-0" />
+                            <span className="truncate">via {formatJumpChainCompact(srv.jumpHosts)}</span>
+                          </p>
+                        )}
                         {(srv.categories?.length ?? 0) > 0 && (
                           <div className="flex flex-wrap items-center gap-1 mt-1">
                             {(srv.categories ?? []).map((cat) => {
@@ -2032,7 +2082,26 @@ export function DashboardView({
                         )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        {(() => {
+                        {hasJumpHosts(srv) ? (
+                          <div
+                            className="space-y-0.5"
+                            title={tr(
+                              'Clients über Jumphost werden niemals angepingt.',
+                              'Clients reached via jump host are never pinged.'
+                            )}
+                          >
+                            <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-500 dark:text-slate-400">
+                              <Route className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400 shrink-0" />
+                              {tr('Via Jumphost · Kein Ping', 'Via Jump Host · No Ping')}
+                            </span>
+                            <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                              {tr(
+                                `${srv.jumpHosts?.length ?? 0} Hop${(srv.jumpHosts?.length ?? 0) === 1 ? '' : 's'} · Ping gesperrt`,
+                                `${srv.jumpHosts?.length ?? 0} hop${(srv.jumpHosts?.length ?? 0) === 1 ? '' : 's'} · Ping disabled`
+                              )}
+                            </p>
+                          </div>
+                        ) : (() => {
                           const autoPingOffLabel = !globalPingAllowed
                             ? tr('Auto-Ping global aus', 'Auto-ping globally off')
                             : !userPingEnabled
@@ -2146,56 +2215,69 @@ export function DashboardView({
                         })()}
                       </td>
                       <td className="py-3 pl-4 pr-6 text-right whitespace-nowrap">
-                        <div className="inline-flex items-center gap-3">
-                          {canManageServers && srv.userId === currentUser.id && (
+                        {hasJumpHosts(srv) ? (
+                          <span
+                            title={tr(
+                              'Ping ist für Clients über Jumphost dauerhaft deaktiviert und nicht aktivierbar.',
+                              'Ping is permanently disabled and cannot be enabled for clients reached via jump host.'
+                            )}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700/80 cursor-not-allowed"
+                          >
+                            <Ban className="w-3 h-3 shrink-0" />
+                            <span>{tr('Kein Ping', 'No Ping')}</span>
+                          </span>
+                        ) : (
+                          <div className="inline-flex items-center gap-3">
+                            {canManageServers && srv.userId === currentUser.id && (
+                              <button
+                                type="button"
+                                onClick={() => handleToggleServerPing(srv)}
+                                disabled={togglingServerPingId === srv.id}
+                                title={
+                                  srv.pingEnabled !== false
+                                    ? tr(
+                                        'Regelmäßigen Auto-Ping für diese IP deaktivieren (manuelles Prüfen bleibt möglich)',
+                                        'Disable periodic auto-ping for this IP (manual check still works)'
+                                      )
+                                    : tr(
+                                        'Regelmäßigen Auto-Ping für diese IP aktivieren',
+                                        'Enable periodic auto-ping for this IP'
+                                      )
+                                }
+                                className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer disabled:opacity-40 ${
+                                  srv.pingEnabled !== false
+                                    ? 'text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700'
+                                    : 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                                }`}
+                              >
+                                {srv.pingEnabled !== false ? (
+                                  <>
+                                    <Ban className="w-3 h-3" />
+                                    <span>{tr('Auto aus', 'Auto off')}</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Activity className="w-3 h-3" />
+                                    <span>{tr('Auto an', 'Auto on')}</span>
+                                  </>
+                                )}
+                              </button>
+                            )}
                             <button
                               type="button"
-                              onClick={() => handleToggleServerPing(srv)}
-                              disabled={togglingServerPingId === srv.id}
-                              title={
-                                srv.pingEnabled !== false
-                                  ? tr(
-                                      'Regelmäßigen Auto-Ping für diese IP deaktivieren (manuelles Prüfen bleibt möglich)',
-                                      'Disable periodic auto-ping for this IP (manual check still works)'
-                                    )
-                                  : tr(
-                                      'Regelmäßigen Auto-Ping für diese IP aktivieren',
-                                      'Enable periodic auto-ping for this IP'
-                                    )
-                              }
-                              className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded transition-colors cursor-pointer disabled:opacity-40 ${
-                                srv.pingEnabled !== false
-                                  ? 'text-slate-600 dark:text-slate-400 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700'
-                                  : 'text-emerald-800 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/40 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
-                              }`}
-                            >
-                              {srv.pingEnabled !== false ? (
-                                <>
-                                  <Ban className="w-3 h-3" />
-                                  <span>{tr('Auto aus', 'Auto off')}</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Activity className="w-3 h-3" />
-                                  <span>{tr('Auto an', 'Auto on')}</span>
-                                </>
+                              onClick={() => handleManualPingOne(srv.id)}
+                              disabled={isRowPinging}
+                              title={tr(
+                                'Diese IP jetzt manuell prüfen (funktioniert auch bei deaktiviertem Auto-Ping)',
+                                'Check this IP manually now (works even when auto-ping is disabled)'
                               )}
+                              className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
+                            >
+                              <RefreshCw className={`w-3.5 h-3.5 ${isRowPinging ? 'animate-spin' : ''}`} />
+                              {tr('Prüfen', 'Check')}
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            onClick={() => handleManualPingOne(srv.id)}
-                            disabled={isRowPinging}
-                            title={tr(
-                              'Diese IP jetzt manuell prüfen (funktioniert auch bei deaktiviertem Auto-Ping)',
-                              'Check this IP manually now (works even when auto-ping is disabled)'
-                            )}
-                            className="inline-flex items-center gap-1 text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-300 disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
-                          >
-                            <RefreshCw className={`w-3.5 h-3.5 ${isRowPinging ? 'animate-spin' : ''}`} />
-                            {tr('Prüfen', 'Check')}
-                          </button>
-                        </div>
+                          </div>
+                        )}
                       </td>
                     </tr>
                   );

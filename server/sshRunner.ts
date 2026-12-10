@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { decryptSecret, type SshCommand, type UserCertificateBundle } from './store.ts';
+import { decryptSecret, type JumpHost, type SshCommand, type UserCertificateBundle } from './store.ts';
 import { getUserKnownHostsPath } from './knownHosts.ts';
 import {
   executeWorkflowEngine,
@@ -72,8 +72,60 @@ function probeTcpPort(ip: string, port: number, timeoutMs = 2000): Promise<{ rea
   });
 }
 
+export function formatJumpHostEndpoint(hop: Pick<JumpHost, 'ipAddress' | 'port' | 'sshUser'>): string {
+  const host = net.isIP(hop.ipAddress) === 6 ? `[${hop.ipAddress}]` : hop.ipAddress;
+  return `${hop.sshUser}@${host}:${hop.port}`;
+}
+
+export function formatProxyJumpSpec(jumpHosts?: JumpHost[]): string {
+  if (!Array.isArray(jumpHosts) || jumpHosts.length === 0) return '';
+  return jumpHosts.map((hop) => formatJumpHostEndpoint(hop)).join(',');
+}
+
+export function writeEphemeralSshConfig(params: {
+  tempDir: string;
+  privKeyPath: string;
+  certPath?: string;
+  ignoreHostKey: boolean;
+  knownHostsPath?: string;
+  batchMode?: boolean;
+  useAskPass?: boolean;
+  interactiveShell?: boolean;
+}): string {
+  const configPath = path.join(params.tempDir, 'ssh_config');
+  const lines = [
+    'Host *',
+    `  IdentityFile "${params.privKeyPath}"`,
+    ...(params.certPath ? [`  CertificateFile "${params.certPath}"`] : []),
+    '  IdentitiesOnly yes',
+    '  PasswordAuthentication no',
+    '  KbdInteractiveAuthentication no',
+    ...(params.ignoreHostKey
+      ? ['  StrictHostKeyChecking no', '  UserKnownHostsFile /dev/null']
+      : [
+          '  StrictHostKeyChecking accept-new',
+          `  UserKnownHostsFile "${params.knownHostsPath || '/dev/null'}"`,
+          '  HashKnownHosts no',
+        ]),
+    '  ConnectTimeout 10',
+    ...(params.interactiveShell
+      ? [
+          '  ServerAliveInterval 30',
+          '  ServerAliveCountMax 3',
+          ...(params.useAskPass ? ['  NumberOfPasswordPrompts 1'] : []),
+        ]
+      : params.useAskPass
+        ? ['  NumberOfPasswordPrompts 1']
+        : params.batchMode !== false
+          ? ['  BatchMode yes']
+          : []),
+  ];
+  fs.writeFileSync(configPath, `${lines.join('\n')}\n`, { mode: 0o600 });
+  return configPath;
+}
+
 function wipeAndRemoveDir(dir: string) {
-  for (const name of ['zertifikat', 'passphrase', 'askpass.sh']) {
+  for (const name of ['zertifikat', 'passphrase', 'askpass.sh', 'ssh_config']) {
     try {
       const target = path.join(dir, name);
       if (fs.existsSync(target)) {
@@ -156,6 +208,7 @@ export async function executeSshCommand(params: {
   port: number;
   sshUser: string;
   serverLabel?: string;
+  jumpHosts?: JumpHost[];
   command: SshCommand;
   certificate: UserCertificateBundle;
   passphrase?: string;
@@ -167,6 +220,8 @@ export async function executeSshCommand(params: {
   const sshBinary = findOpenSshBinary();
   const hasCert = Boolean(params.certificate.certContent && params.certificate.certContent.trim());
   const isWorkflow = params.command.kind === 'workflow';
+  const jumpHosts = Array.isArray(params.jumpHosts) ? params.jumpHosts : [];
+  const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
   const displayHostKeyArgs = params.ignoreHostKey
     ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
     : ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=<known_hosts>'];
@@ -178,6 +233,7 @@ export async function executeSshCommand(params: {
 
   const displayInvocation = [
     'ssh',
+    ...(proxyJumpSpec ? ['-J', proxyJumpSpec] : []),
     '-i',
     '/tmp/trixiessh-XXXXXX/zertifikat',
     ...(hasCert ? ['-o', 'CertificateFile=/tmp/trixiessh-XXXXXX/zertifikat-cert.pub'] : []),
@@ -244,38 +300,64 @@ export async function executeSshCommand(params: {
         childEnv.TRIXIESSH_PASS_FILE = passPath;
       }
 
+      const knownHostsPath = params.ignoreHostKey ? undefined : getUserKnownHostsPath(params.userId);
       const liveHostKeyArgs = params.ignoreHostKey
         ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
         : [
             '-o',
             'StrictHostKeyChecking=accept-new',
             '-o',
-            `UserKnownHostsFile=${getUserKnownHostsPath(params.userId)}`,
+            `UserKnownHostsFile=${knownHostsPath}`,
             '-o',
             'HashKnownHosts=no',
           ];
 
-      const baseArgs = [
-        '-i',
-        privKeyPath,
-        ...(hasCert ? ['-o', `CertificateFile=${certPath}`] : []),
-        '-o',
-        'IdentitiesOnly=yes',
-        // BatchMode=yes disables SSH_ASKPASS and NumberOfPasswordPrompts=0 skips the key passphrase loop;
-        // use NumberOfPasswordPrompts=1 with PasswordAuthentication=no so SSH_ASKPASS unlocks the key once.
-        ...(useAskPass ? ['-o', 'NumberOfPasswordPrompts=1'] : ['-o', 'BatchMode=yes']),
-        '-o',
-        'PasswordAuthentication=no',
-        '-o',
-        'KbdInteractiveAuthentication=no',
-        ...liveHostKeyArgs,
-        '-o',
-        'ConnectTimeout=10',
-        '-p',
-        String(params.port),
-        `${params.sshUser}@${params.ipAddress}`,
-        '--',
-      ];
+      let baseArgs: string[];
+      if (proxyJumpSpec) {
+        // Ephemeral ssh_config (-F) is automatically forwarded by OpenSSH to every ProxyJump hop,
+        // ensuring IdentityFile, CertificateFile, known_hosts, and AskPass settings apply across all hops.
+        const sshConfigPath = writeEphemeralSshConfig({
+          tempDir,
+          privKeyPath,
+          certPath: hasCert ? certPath : undefined,
+          ignoreHostKey: Boolean(params.ignoreHostKey),
+          knownHostsPath,
+          batchMode: !useAskPass,
+          useAskPass,
+        });
+        baseArgs = [
+          '-F',
+          sshConfigPath,
+          '-o',
+          `ProxyJump=${proxyJumpSpec}`,
+          '-p',
+          String(params.port),
+          `${params.sshUser}@${params.ipAddress}`,
+          '--',
+        ];
+      } else {
+        baseArgs = [
+          '-i',
+          privKeyPath,
+          ...(hasCert ? ['-o', `CertificateFile=${certPath}`] : []),
+          '-o',
+          'IdentitiesOnly=yes',
+          // BatchMode=yes disables SSH_ASKPASS and NumberOfPasswordPrompts=0 skips the key passphrase loop;
+          // use NumberOfPasswordPrompts=1 with PasswordAuthentication=no so SSH_ASKPASS unlocks the key once.
+          ...(useAskPass ? ['-o', 'NumberOfPasswordPrompts=1'] : ['-o', 'BatchMode=yes']),
+          '-o',
+          'PasswordAuthentication=no',
+          '-o',
+          'KbdInteractiveAuthentication=no',
+          ...liveHostKeyArgs,
+          '-o',
+          'ConnectTimeout=10',
+          '-p',
+          String(params.port),
+          `${params.sshUser}@${params.ipAddress}`,
+          '--',
+        ];
+      }
 
       const runSingleRemote = (remoteCommand: string, timeoutMs: number) =>
         new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
@@ -328,10 +410,11 @@ export async function executeSshCommand(params: {
           runRemoteCommand: runSingleRemote,
         });
 
+        const wfJumpPrefix = proxyJumpSpec ? `-J ${proxyJumpSpec} ` : '';
         const wfInvocation =
           wfRes.commandsRun.length > 0
             ? `[JSON-Workflow · ${wfRes.executedSteps} Schritte · ${wfRes.commandsRun.length} SSH-Befehle]\n${wfRes.commandsRun
-                .map((c, i) => `  ${i + 1}. ssh ... ${params.sshUser}@${params.ipAddress} -- ${c}`)
+                .map((c, i) => `  ${i + 1}. ssh ${wfJumpPrefix}... ${params.sshUser}@${params.ipAddress} -- ${c}`)
                 .join('\n')}`
             : displayInvocation;
 
@@ -364,12 +447,18 @@ export async function executeSshCommand(params: {
   const meta = params.certificate.metadata;
   const principalAllowed =
     !hasCert || meta.principals.length === 0 || meta.principals.includes(params.sshUser);
-  const probe = await probeTcpPort(params.ipAddress, params.port, 1800);
+  const probe =
+    jumpHosts.length > 0 ? null : await probeTcpPort(params.ipAddress, params.port, 1800);
 
   const hasEffectivePassphrase = Boolean(
     (typeof params.passphrase === 'string' && params.passphrase.length > 0) ||
       params.certificate.passphraseEncrypted
   );
+
+  const jumpRouteDisplay =
+    jumpHosts.length > 0
+      ? `${jumpHosts.map((h) => formatJumpHostEndpoint(h)).join(' -> ')} -> ${params.sshUser}@${params.ipAddress}:${params.port}`
+      : '';
 
   const checks: string[] = [
     hasCert
@@ -394,11 +483,18 @@ export async function executeSshCommand(params: {
       : [
           `  · Anmeldemodus: Klassische Public-Key-Authentifizierung (authorized_keys, ohne zertifikat-cert.pub)`,
         ]),
-    `  · TCP-Verbindungstest ${params.ipAddress}:${params.port}: ${
-      probe.reachable
-        ? `Erreichbar${probe.banner ? ` (${probe.banner})` : ''}`
-        : `Nicht erreichbar (${probe.error ?? 'keine Antwort'})`
-    }`,
+    ...(jumpHosts.length > 0
+      ? [
+          `  · Jumphost-Kette (${jumpHosts.length} ${jumpHosts.length === 1 ? 'Hop' : 'Hops'}): ${jumpRouteDisplay}`,
+          `  · Direkter Ping / TCP-Test zum Ziel: Deaktiviert (Ziel hinter Jumphost)`,
+        ]
+      : [
+          `  · TCP-Verbindungstest ${params.ipAddress}:${params.port}: ${
+            probe?.reachable
+              ? `Erreichbar${probe.banner ? ` (${probe.banner})` : ''}`
+              : `Nicht erreichbar (${probe?.error ?? 'keine Antwort'})`
+          }`,
+        ]),
     ...(params.command.kind === 'chain' && params.command.steps.length > 0
       ? [
           '',

@@ -8,8 +8,13 @@ import path from 'node:path';
 import type { Writable } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { getUserKnownHostsPath } from './knownHosts.ts';
-import { findOpenSshBinary } from './sshRunner.ts';
-import { decryptSecret, store, type UserCertificateBundle } from './store.ts';
+import {
+  findOpenSshBinary,
+  formatJumpHostEndpoint,
+  formatProxyJumpSpec,
+  writeEphemeralSshConfig,
+} from './sshRunner.ts';
+import { decryptSecret, store, type JumpHost, type UserCertificateBundle } from './store.ts';
 
 export interface ShellTicketPayload {
   userId: string;
@@ -18,6 +23,7 @@ export interface ShellTicketPayload {
   ipAddress: string;
   port: number;
   sshUser: string;
+  jumpHosts?: JumpHost[];
   certificateId: string;
   passphrase?: string;
   ignoreHostKey: boolean;
@@ -64,7 +70,7 @@ function consumeShellTicket(token: string): ShellTicketPayload | null {
 }
 
 function wipeAndRemoveDir(dir: string) {
-  for (const name of ['zertifikat', 'passphrase', 'askpass.sh']) {
+  for (const name of ['zertifikat', 'passphrase', 'askpass.sh', 'ssh_config']) {
     try {
       const target = path.join(dir, name);
       if (fs.existsSync(target)) {
@@ -296,6 +302,13 @@ async function runSandboxPreviewShell(
   const principalAllowed =
     !hasCert || meta.principals.length === 0 || meta.principals.includes(ticket.sshUser);
 
+  const jumpHosts = Array.isArray(ticket.jumpHosts) ? ticket.jumpHosts : [];
+  const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
+  const jumpRouteDisplay =
+    jumpHosts.length > 0
+      ? `${jumpHosts.map((h) => formatJumpHostEndpoint(h)).join(' -> ')} -> ${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`
+      : '';
+
   const hostKeyArgs = ticket.ignoreHostKey
     ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
     : ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=<known_hosts>'];
@@ -303,6 +316,7 @@ async function runSandboxPreviewShell(
   const displayInvocation = [
     'ssh',
     '-tt',
+    ...(proxyJumpSpec ? ['-J', proxyJumpSpec] : []),
     '-i',
     '/tmp/trixiessh-shell-XXXXXX/zertifikat',
     ...(hasCert ? ['-o', 'CertificateFile=/tmp/trixiessh-shell-XXXXXX/zertifikat-cert.pub'] : []),
@@ -324,14 +338,18 @@ async function runSandboxPreviewShell(
     type: 'ready',
     mode: 'sandbox-preview',
     target: `${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`,
+    jumpHosts,
     certificateName: certificate.name,
   });
 
-  const probe = await probeTcpBanner(ticket.ipAddress, ticket.port, 1800);
+  const probe = jumpHosts.length > 0 ? null : await probeTcpBanner(ticket.ipAddress, ticket.port, 1800);
 
   const lines = [
     `\x1b[1;36m=== SSH-Shell Vorschau-Modus (kein /usr/bin/ssh in dieser Sandbox) ===\x1b[0m`,
     `Ziel:          \x1b[1m${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}\x1b[0m${ticket.serverLabel ? ` (${ticket.serverLabel})` : ''}`,
+    ...(jumpHosts.length > 0
+      ? [`Jumphost-Pfad: \x1b[36m${jumpRouteDisplay}\x1b[0m`]
+      : []),
     `Zertifikat:    ${certificate.name} (${hasCert ? '3-Dateien-Verbund' : '2-Dateien-Schlüsselpaar'})`,
     `Fingerabdruck: ${meta.pubKeyFingerprint || '—'}`,
     ...(hasCert
@@ -348,11 +366,15 @@ async function runSandboxPreviewShell(
           }`,
         ]
       : []),
-    `TCP-Prüfung:   ${
-      probe.reachable
-        ? `\x1b[32mErreichbar\x1b[0m${probe.banner ? ` (${probe.banner})` : ''}`
-        : `\x1b[33mNicht erreichbar\x1b[0m (${probe.error ?? 'keine Antwort'})`
-    }`,
+    ...(jumpHosts.length > 0
+      ? [`TCP-Prüfung:   \x1b[90mÜbersprungen (Ziel über Jumphost erreichbar)\x1b[0m`]
+      : [
+          `TCP-Prüfung:   ${
+            probe?.reachable
+              ? `\x1b[32mErreichbar\x1b[0m${probe.banner ? ` (${probe.banner})` : ''}`
+              : `\x1b[33mNicht erreichbar\x1b[0m (${probe?.error ?? 'keine Antwort'})`
+          }`,
+        ]),
     ``,
     `\x1b[90mOpenSSH-Aufruf auf Debian 13 (Trixie):\x1b[0m`,
     `\x1b[37m$ ${displayInvocation}\x1b[0m`,
@@ -405,12 +427,15 @@ function startLiveOpenSshShell(
   let logged = false;
 
   const hasCert = Boolean(certificate.certContent && certificate.certContent.trim());
+  const jumpHosts = Array.isArray(ticket.jumpHosts) ? ticket.jumpHosts : [];
+  const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
   const displayHostKeyArgs = ticket.ignoreHostKey
     ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
     : ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=<known_hosts>'];
   const displayInvocation = [
     'ssh',
     '-tt',
+    ...(proxyJumpSpec ? ['-J', proxyJumpSpec] : []),
     '-i',
     '/tmp/trixiessh-shell-XXXXXX/zertifikat',
     ...(hasCert ? ['-o', 'CertificateFile=/tmp/trixiessh-shell-XXXXXX/zertifikat-cert.pub'] : []),
@@ -482,46 +507,70 @@ function startLiveOpenSshShell(
       fs.writeFileSync(certPath, certificate.certContent, { mode: 0o644 });
     }
 
-    const liveHostKeyArgs = ticket.ignoreHostKey
-      ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
-      : [
-          '-o',
-          'StrictHostKeyChecking=accept-new',
-          '-o',
-          `UserKnownHostsFile=${getUserKnownHostsPath(ticket.userId)}`,
-          '-o',
-          'HashKnownHosts=no',
-        ];
-
-    const sshArgs = [
-      '-tt',
-      '-i',
-      privKeyPath,
-      ...(hasCert ? ['-o', `CertificateFile=${certPath}`] : []),
-      '-o',
-      'IdentitiesOnly=yes',
-      '-o',
-      'PasswordAuthentication=no',
-      '-o',
-      'KbdInteractiveAuthentication=no',
-      ...liveHostKeyArgs,
-      '-o',
-      'ConnectTimeout=10',
-      '-o',
-      'ServerAliveInterval=30',
-      '-o',
-      'ServerAliveCountMax=3',
-      '-p',
-      String(ticket.port),
-      `${ticket.sshUser}@${ticket.ipAddress}`,
-    ];
-
     const effectivePassphrase =
       typeof ticket.passphrase === 'string' && ticket.passphrase.length > 0
         ? ticket.passphrase
         : certificate.passphraseEncrypted
           ? decryptSecret(certificate.passphraseEncrypted)
           : '';
+
+    const knownHostsPath = ticket.ignoreHostKey ? undefined : getUserKnownHostsPath(ticket.userId);
+    const liveHostKeyArgs = ticket.ignoreHostKey
+      ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
+      : [
+          '-o',
+          'StrictHostKeyChecking=accept-new',
+          '-o',
+          `UserKnownHostsFile=${knownHostsPath}`,
+          '-o',
+          'HashKnownHosts=no',
+        ];
+
+    let sshArgs: string[];
+    if (proxyJumpSpec) {
+      const sshConfigPath = writeEphemeralSshConfig({
+        tempDir,
+        privKeyPath,
+        certPath: hasCert ? certPath : undefined,
+        ignoreHostKey: Boolean(ticket.ignoreHostKey),
+        knownHostsPath,
+        useAskPass: Boolean(effectivePassphrase),
+        interactiveShell: true,
+      });
+      sshArgs = [
+        '-tt',
+        '-F',
+        sshConfigPath,
+        '-o',
+        `ProxyJump=${proxyJumpSpec}`,
+        '-p',
+        String(ticket.port),
+        `${ticket.sshUser}@${ticket.ipAddress}`,
+      ];
+    } else {
+      sshArgs = [
+        '-tt',
+        '-i',
+        privKeyPath,
+        ...(hasCert ? ['-o', `CertificateFile=${certPath}`] : []),
+        '-o',
+        'IdentitiesOnly=yes',
+        '-o',
+        'PasswordAuthentication=no',
+        '-o',
+        'KbdInteractiveAuthentication=no',
+        ...liveHostKeyArgs,
+        '-o',
+        'ConnectTimeout=10',
+        '-o',
+        'ServerAliveInterval=30',
+        '-o',
+        'ServerAliveCountMax=3',
+        '-p',
+        String(ticket.port),
+        `${ticket.sshUser}@${ticket.ipAddress}`,
+      ];
+    }
 
     const python3 = findPython3Binary();
     const spawnEnv: Record<string, string> = {
@@ -568,6 +617,7 @@ function startLiveOpenSshShell(
       type: 'ready',
       mode: 'openssh-live',
       target: `${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`,
+      jumpHosts,
       certificateName: certificate.name,
     });
 

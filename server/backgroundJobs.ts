@@ -3,6 +3,7 @@ import { executeSshCommand } from './sshRunner.ts';
 import {
   store,
   type ExecutionLog,
+  type JumpHost,
   type SshCommand,
   type UserCertificateBundle,
 } from './store.ts';
@@ -38,6 +39,7 @@ export interface PreparedBackgroundTarget {
     sshUser: string;
     label: string;
     ignoreHostKey: boolean;
+    jumpHosts?: JumpHost[];
   };
   command: SshCommand;
   vars: Record<string, string>;
@@ -203,6 +205,7 @@ class BackgroundJobManager {
                 port: server.port,
                 sshUser: server.sshUser,
                 serverLabel: server.label,
+                jumpHosts: server.jumpHosts,
                 command,
                 certificate: certSnapshot,
                 passphrase: passSnapshot,

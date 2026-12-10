@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   Trash2,
@@ -19,13 +19,21 @@ import {
   Tag,
   Check,
   SlidersHorizontal,
+  Route,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { ShareDialog, formatShareSummary } from './ShareDialog';
 import { BulkServersDialog, type BulkServersPayload } from './BulkSettingsDialogs';
 import { SearchableSelect } from './SearchableSelect';
-import type { AppSettings, BmcCheckResult, ServerCategory, ShareableUser, User, UserServer } from '../types';
+import {
+  JumpHostChainEditor,
+  type JumpHostChainEditorHandle,
+  formatJumpChainCompact,
+  formatJumpChainFull,
+  hasJumpHosts,
+} from './JumpHostChainEditor';
+import type { AppSettings, BmcCheckResult, JumpHost, ServerCategory, ShareableUser, User, UserServer } from '../types';
 
 interface ServersViewProps {
   user: User;
@@ -65,6 +73,7 @@ export function ServersView({
   const [port, setPort] = useState('22');
   const [sshUser, setSshUser] = useState(user.defaultSshUser || 'root');
   const [notes, setNotes] = useState('');
+  const [jumpHosts, setJumpHosts] = useState<JumpHost[]>([]);
   const [pingEnabled, setPingEnabled] = useState(true);
   const [ignoreHostKey, setIgnoreHostKey] = useState(false);
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
@@ -92,6 +101,8 @@ export function ServersView({
   const [bulkQuickBusy, setBulkQuickBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const jumpEditorRef = useRef<JumpHostChainEditorHandle | null>(null);
+  const formRef = useRef<HTMLFormElement | null>(null);
 
   const loadCategories = useCallback(async () => {
     try {
@@ -166,7 +177,13 @@ export function ServersView({
         (s.bmcIpAddress2 || '').toLowerCase().includes(q) ||
         s.sshUser.toLowerCase().includes(q) ||
         s.notes.toLowerCase().includes(q) ||
-        cats.some((c) => c.toLowerCase().includes(q))
+        cats.some((c) => c.toLowerCase().includes(q)) ||
+        (s.jumpHosts ?? []).some(
+          (h) =>
+            h.ipAddress.toLowerCase().includes(q) ||
+            (h.label || '').toLowerCase().includes(q) ||
+            h.sshUser.toLowerCase().includes(q)
+        )
       );
     });
   }, [servers, search, categoryFilter]);
@@ -328,15 +345,19 @@ export function ServersView({
     setPort('22');
     setSshUser(user.defaultSshUser || 'root');
     setNotes('');
+    setJumpHosts([]);
     setPingEnabled(true);
     setIgnoreHostKey(false);
     setSelectedCategories([]);
     setInlineCategoryName('');
     setShareOnCreate(false);
+    jumpEditorRef.current?.resetDraft();
   }
 
   function startEdit(srv: UserServer) {
     setError(null);
+    setNotice(null);
+    const hops = srv.jumpHosts ?? [];
     setEditingId(srv.id);
     setLabel(srv.label);
     setIpAddress(srv.ipAddress);
@@ -345,28 +366,55 @@ export function ServersView({
     setPort(String(srv.port));
     setSshUser(srv.sshUser);
     setNotes(srv.notes || '');
-    setPingEnabled(srv.pingEnabled !== false);
+    setJumpHosts(hops);
+    setPingEnabled(hops.length > 0 ? false : srv.pingEnabled !== false);
     setIgnoreHostKey(Boolean(srv.ignoreHostKey));
     setSelectedCategories(srv.categories ?? []);
     setInlineCategoryName('');
     setShareOnCreate(false);
+    jumpEditorRef.current?.resetDraft();
+    formRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+  }
+
+  function handleJumpHostsChange(next: JumpHost[]) {
+    setJumpHosts(next);
+    if (next.length > 0) {
+      setPingEnabled(false);
+    }
   }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setNotice(null);
+
+    const committed = jumpEditorRef.current?.commitPendingHop();
+    if (committed && !committed.ok) {
+      setError(
+        committed.error ||
+          tr('Ungültiger Jumphost-Eintrag.', 'Invalid jump host entry.')
+      );
+      return;
+    }
+
+    const finalJumpHosts = committed ? committed.jumpHosts : jumpHosts;
+    const effectivePingEnabled = finalJumpHosts.length > 0 ? false : pingEnabled;
+    const wasEditing = Boolean(editingId);
+    const savedDisplayName = label.trim() || ipAddress.trim();
+
     setSaving(true);
     try {
       if (editingId) {
         await api.updateServer(editingId, {
-          label: label.trim() || ipAddress.trim(),
+          label: savedDisplayName,
           ipAddress: ipAddress.trim(),
           bmcIpAddress: bmcIpAddress.trim(),
           bmcIpAddress2: bmcIpAddress2.trim(),
           port: Number(port) || 22,
           sshUser: sshUser.trim() || 'root',
           notes: notes.trim(),
-          pingEnabled,
+          jumpHosts: finalJumpHosts,
+          pingEnabled: effectivePingEnabled,
           ignoreHostKey,
           categories: selectedCategories,
         });
@@ -379,14 +427,15 @@ export function ServersView({
         });
       } else {
         await api.createServer({
-          label: label.trim() || ipAddress.trim(),
+          label: savedDisplayName,
           ipAddress: ipAddress.trim(),
           bmcIpAddress: bmcIpAddress.trim(),
           bmcIpAddress2: bmcIpAddress2.trim(),
           port: Number(port) || 22,
           sshUser: sshUser.trim() || 'root',
           notes: notes.trim(),
-          pingEnabled,
+          jumpHosts: finalJumpHosts,
+          pingEnabled: effectivePingEnabled,
           ignoreHostKey: allowInsecureHostKey ? ignoreHostKey : false,
           categories: selectedCategories,
           ...(canShare && shareOnCreate ? { sharedWithAll: true, sharedWithUserIds: [] } : {}),
@@ -394,6 +443,21 @@ export function ServersView({
       }
       await Promise.all([onRefresh(), loadCategories()]);
       resetForm();
+      setNotice(
+        finalJumpHosts.length > 0
+          ? wasEditing
+            ? tr(
+                `Server „${savedDisplayName}“ mit ${finalJumpHosts.length} Jumphost${finalJumpHosts.length > 1 ? 's' : ''} gespeichert (Ping deaktiviert).`,
+                `Server "${savedDisplayName}" saved with ${finalJumpHosts.length} jump host${finalJumpHosts.length > 1 ? 's' : ''} (ping disabled).`
+              )
+            : tr(
+                `Server „${savedDisplayName}“ mit ${finalJumpHosts.length} Jumphost${finalJumpHosts.length > 1 ? 's' : ''} hinzugefügt (Ping deaktiviert).`,
+                `Server "${savedDisplayName}" added with ${finalJumpHosts.length} jump host${finalJumpHosts.length > 1 ? 's' : ''} (ping disabled).`
+              )
+          : wasEditing
+          ? tr(`Änderungen für „${savedDisplayName}“ gespeichert.`, `Changes for "${savedDisplayName}" saved.`)
+          : tr(`Server „${savedDisplayName}“ hinzugefügt.`, `Server "${savedDisplayName}" added.`)
+      );
     } catch (err) {
       setError(
         err instanceof Error
@@ -424,6 +488,7 @@ export function ServersView({
   }
 
   async function handleTogglePing(srv: UserServer) {
+    if (hasJumpHosts(srv)) return;
     setTogglingPingId(srv.id);
     setError(null);
     try {
@@ -782,7 +847,7 @@ export function ServersView({
       )}
 
       {canManageServers && (
-      <form onSubmit={handleSubmit} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-4">
+      <form ref={formRef} onSubmit={handleSubmit} className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-4">
         <div className="flex items-center justify-between gap-4">
           <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
             {editingId
@@ -892,7 +957,7 @@ export function ServersView({
             />
           </div>
 
-          <div className="sm:col-span-2 lg:col-span-5">
+          <div className="sm:col-span-2 lg:col-span-8">
             <label htmlFor="srv-notes" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               {tr('Notiz (optional)', 'Notes (optional)')}
             </label>
@@ -907,21 +972,6 @@ export function ServersView({
               )}
               className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
-          </div>
-
-          <div className="sm:col-span-2 lg:col-span-3">
-            <button
-              type="submit"
-              disabled={saving}
-              className="w-full inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <Plus className="w-4 h-4" />
-              {saving
-                ? tr('Speichert...', 'Saving...')
-                : editingId
-                ? tr('Änderungen speichern', 'Save Changes')
-                : tr('Hinzufügen', 'Add Server')}
-            </button>
           </div>
         </div>
 
@@ -1005,23 +1055,48 @@ export function ServersView({
           )}
         </div>
 
+        {/* Multi-Hop Jump Host Chain */}
+        <JumpHostChainEditor
+          ref={jumpEditorRef}
+          value={jumpHosts}
+          onChange={handleJumpHostsChange}
+          savedServers={servers}
+          excludeServerId={editingId}
+          defaultSshUser={sshUser || user.defaultSshUser || 'root'}
+        />
+
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 pt-1">
-          <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+          <label
+            className={`inline-flex items-center gap-2 text-xs ${
+              jumpHosts.length > 0
+                ? 'text-slate-400 cursor-not-allowed'
+                : 'text-slate-700 dark:text-slate-300 cursor-pointer'
+            }`}
+          >
             <input
               type="checkbox"
-              checked={pingEnabled}
-              onChange={(e) => setPingEnabled(e.target.checked)}
-              className="rounded border-slate-300 dark:border-slate-700 text-blue-700 dark:text-blue-400 focus:ring-blue-600"
+              checked={jumpHosts.length > 0 ? false : pingEnabled}
+              disabled={jumpHosts.length > 0}
+              onChange={(e) => {
+                if (jumpHosts.length === 0) setPingEnabled(e.target.checked);
+              }}
+              className="rounded border-slate-300 dark:border-slate-700 text-blue-700 dark:text-blue-400 focus:ring-blue-600 disabled:opacity-50"
             />
             <span>
               {tr(
                 'Diese IP automatisch anpingen (Erreichbarkeitsprüfung)',
                 'Auto-ping this IP (reachability check)'
               )}
-              {!globalPingAllowed && (
+              {jumpHosts.length > 0 ? (
                 <span className="text-amber-700 dark:text-amber-400 ml-1.5">
-                  ({tr('aktuell vom Admin global deaktiviert', 'currently disabled globally by admin')})
+                  ({tr('über Jumphost deaktiviert · nicht aktivierbar', 'disabled via jump host · cannot be enabled')})
                 </span>
+              ) : (
+                !globalPingAllowed && (
+                  <span className="text-amber-700 dark:text-amber-400 ml-1.5">
+                    ({tr('aktuell vom Admin global deaktiviert', 'currently disabled globally by admin')})
+                  </span>
+                )
               )}
             </span>
           </label>
@@ -1072,6 +1147,32 @@ export function ServersView({
               </span>
             </label>
           )}
+        </div>
+
+        <div className="pt-3 border-t border-slate-100 dark:border-slate-800/70 flex flex-wrap items-center justify-end gap-2">
+          {editingId && (
+            <button
+              type="button"
+              onClick={resetForm}
+              disabled={saving}
+              className="inline-flex items-center justify-center gap-1.5 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <X className="w-4 h-4" />
+              {tr('Abbrechen', 'Cancel')}
+            </button>
+          )}
+          <button
+            type="submit"
+            disabled={saving}
+            className="inline-flex items-center justify-center gap-1.5 px-5 py-2 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {editingId ? <Check className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+            {saving
+              ? tr('Speichert...', 'Saving...')
+              : editingId
+              ? tr('Änderungen speichern', 'Save Changes')
+              : tr('Server hinzufügen', 'Add Server')}
+          </button>
         </div>
       </form>
       )}
@@ -1138,9 +1239,22 @@ export function ServersView({
                 <>
                   <button
                     type="button"
-                    disabled={bulkQuickBusy}
+                    disabled={bulkQuickBusy || selectedServers.every((s) => hasJumpHosts(s))}
                     onClick={() => handleQuickBulkServers({ pingEnabled: true })}
-                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-900 dark:text-emerald-200 bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700/80 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 disabled:opacity-50 rounded-md transition-colors cursor-pointer"
+                    title={
+                      selectedServers.every((s) => hasJumpHosts(s))
+                        ? tr(
+                            'Ping ist für Server über Jumphost nicht aktivierbar.',
+                            'Ping cannot be enabled for servers reached via jump host.'
+                          )
+                        : selectedServers.some((s) => hasJumpHosts(s))
+                        ? tr(
+                            'Aktiviert Ping für direkte Server (Jumphost-Server bleiben automatisch ohne Ping)',
+                            'Enables ping for direct servers (jump host servers automatically stay without ping)'
+                          )
+                        : undefined
+                    }
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium text-emerald-900 dark:text-emerald-200 bg-white dark:bg-slate-900 border border-emerald-300 dark:border-emerald-700/80 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer"
                   >
                     <Activity className="w-3.5 h-3.5 text-emerald-700 dark:text-emerald-400" />
                     {tr('Ping an', 'Ping On')}
@@ -1318,6 +1432,18 @@ export function ServersView({
                         <p className="text-slate-500 dark:text-slate-400">
                           {srv.sshUser} · Port {srv.port}
                         </p>
+                        {hasJumpHosts(srv) && (
+                          <p
+                            className="inline-flex items-center gap-1 mt-1 px-1.5 py-0.5 rounded bg-blue-50 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800/70 text-[11px] text-blue-800 dark:text-blue-300 max-w-xs truncate"
+                            title={tr(
+                              `Jumphost-Kette: ${formatJumpChainFull(srv.jumpHosts)} → ${srv.ipAddress}:${srv.port}`,
+                              `Jump host chain: ${formatJumpChainFull(srv.jumpHosts)} → ${srv.ipAddress}:${srv.port}`
+                            )}
+                          >
+                            <Route className="w-3 h-3 shrink-0" />
+                            <span className="truncate">via {formatJumpChainCompact(srv.jumpHosts)}</span>
+                          </p>
+                        )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         {bmcEntries.length > 0 ? (
@@ -1403,7 +1529,18 @@ export function ServersView({
                         )}
                       </td>
                       <td className="py-3 px-4 text-xs whitespace-nowrap">
-                        {isOwner && canManageServers ? (
+                        {hasJumpHosts(srv) ? (
+                          <span
+                            title={tr(
+                              'Clients über Jumphost werden niemals angepingt; Ping ist nicht aktivierbar.',
+                              'Clients reached via jump host are never pinged; ping cannot be enabled.'
+                            )}
+                            className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-medium text-slate-500 dark:text-slate-400 bg-slate-100 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 cursor-not-allowed"
+                          >
+                            <Ban className="w-3 h-3 shrink-0" />
+                            <span>{tr('Jumphost · Aus', 'Jump Host · Off')}</span>
+                          </span>
+                        ) : isOwner && canManageServers ? (
                           <button
                             type="button"
                             onClick={() => handleTogglePing(srv)}

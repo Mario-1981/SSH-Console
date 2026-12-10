@@ -183,6 +183,7 @@ pub const ALL_TABLES: &[TableSpec] = &[
             ("ping_enabled", ColKind::Int),
             ("ignore_host_key", ColKind::Int),
             ("categories_json", ColKind::Text),
+            ("jump_hosts_json", ColKind::Text),
             ("last_online_at", ColKind::Text),
             ("shared_with_all", ColKind::Int),
             ("shared_with_user_ids", ColKind::Text),
@@ -381,6 +382,7 @@ const MARIADB_DDL: &[&str] = &[
         `ping_enabled` TINYINT(1) NOT NULL DEFAULT 1,
         `ignore_host_key` TINYINT(1) NOT NULL DEFAULT 0,
         `categories_json` LONGTEXT NOT NULL,
+        `jump_hosts_json` LONGTEXT NOT NULL,
         `last_online_at` VARCHAR(64) NULL,
         `shared_with_all` TINYINT(1) NOT NULL DEFAULT 0,
         `shared_with_user_ids` LONGTEXT NOT NULL,
@@ -656,6 +658,20 @@ pub fn ensure_mariadb_schema(conn: &mut PooledConn) -> Result<(), String> {
     for ddl in MARIADB_DDL {
         conn.query_drop(*ddl)
             .map_err(|e| format!("MariaDB-Schema konnte nicht erstellt werden: {e}"))?;
+    }
+    let has_jump_col = conn
+        .query_first::<String, _>(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_servers' AND COLUMN_NAME = 'jump_hosts_json'",
+        )
+        .map_err(|e| format!("MariaDB-Spaltenprüfung fehlgeschlagen: {e}"))?
+        .is_some();
+    if !has_jump_col {
+        conn.query_drop("ALTER TABLE `user_servers` ADD COLUMN `jump_hosts_json` LONGTEXT NULL")
+            .map_err(|e| format!("MariaDB-Migration (jump_hosts_json) fehlgeschlagen: {e}"))?;
+        conn.query_drop(
+            "UPDATE `user_servers` SET `jump_hosts_json` = '[]' WHERE `jump_hosts_json` IS NULL",
+        )
+        .map_err(|e| format!("MariaDB-Migration (jump_hosts_json Backfill) fehlgeschlagen: {e}"))?;
     }
     Ok(())
 }

@@ -6,6 +6,7 @@ import type {
   DatabaseSchema,
   EncryptedBlob,
   ExecutionLog,
+  JumpHost,
   ServerCategory,
   SshCommand,
   StoredApiKey,
@@ -325,6 +326,7 @@ const MARIADB_SCHEMA_STATEMENTS: string[] = [
     \`ping_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
     \`ignore_host_key\` TINYINT(1) NOT NULL DEFAULT 0,
     \`categories_json\` LONGTEXT NOT NULL,
+    \`jump_hosts_json\` LONGTEXT NOT NULL,
     \`last_online_at\` VARCHAR(64) NULL,
     \`shared_with_all\` TINYINT(1) NOT NULL DEFAULT 0,
     \`shared_with_user_ids\` LONGTEXT NOT NULL,
@@ -425,6 +427,15 @@ const MARIADB_SCHEMA_STATEMENTS: string[] = [
 export async function ensureMariaDbSchema(conn: PoolConnection): Promise<void> {
   for (const ddl of MARIADB_SCHEMA_STATEMENTS) {
     await conn.query(ddl);
+  }
+  const [cols] = await conn.query<RowDataPacket[]>(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_servers' AND COLUMN_NAME = 'jump_hosts_json'`
+  );
+  if (cols.length === 0) {
+    await conn.query(`ALTER TABLE \`user_servers\` ADD COLUMN \`jump_hosts_json\` LONGTEXT NULL`);
+    await conn.query(
+      `UPDATE \`user_servers\` SET \`jump_hosts_json\` = '[]' WHERE \`jump_hosts_json\` IS NULL`
+    );
   }
 }
 
@@ -824,30 +835,35 @@ export async function writeSchemaToMariaDb(
           'ping_enabled',
           'ignore_host_key',
           'categories_json',
+          'jump_hosts_json',
           'last_online_at',
           'shared_with_all',
           'shared_with_user_ids',
           'created_at',
         ],
-        schema.servers.map((s) => [
-          s.id,
-          s.userId,
-          s.ownerUsername,
-          s.label,
-          s.ipAddress,
-          s.bmcIpAddress,
-          s.bmcIpAddress2,
-          s.port,
-          s.sshUser,
-          s.notes,
-          s.pingEnabled ? 1 : 0,
-          s.ignoreHostKey ? 1 : 0,
-          JSON.stringify(s.categories ?? []),
-          s.lastOnlineAt ?? null,
-          s.sharedWithAll ? 1 : 0,
-          JSON.stringify(s.sharedWithUserIds ?? []),
-          s.createdAt,
-        ])
+        schema.servers.map((s) => {
+          const jumpHosts = Array.isArray(s.jumpHosts) ? s.jumpHosts : [];
+          return [
+            s.id,
+            s.userId,
+            s.ownerUsername,
+            s.label,
+            s.ipAddress,
+            s.bmcIpAddress,
+            s.bmcIpAddress2,
+            s.port,
+            s.sshUser,
+            s.notes,
+            jumpHosts.length > 0 ? 0 : s.pingEnabled ? 1 : 0,
+            s.ignoreHostKey ? 1 : 0,
+            JSON.stringify(s.categories ?? []),
+            JSON.stringify(jumpHosts),
+            jumpHosts.length > 0 ? null : s.lastOnlineAt ?? null,
+            s.sharedWithAll ? 1 : 0,
+            JSON.stringify(s.sharedWithUserIds ?? []),
+            s.createdAt,
+          ];
+        })
       );
 
       await batchInsertRows(
@@ -1162,25 +1178,34 @@ export async function readSchemaFromMariaDb(
       updatedAt: String(r.updated_at ?? ''),
     }));
 
-    const servers: UserServer[] = srvRows.map((r) => ({
-      id: String(r.id),
-      userId: String(r.user_id),
-      ownerUsername: String(r.owner_username ?? ''),
-      label: String(r.label),
-      ipAddress: String(r.ip_address),
-      bmcIpAddress: String(r.bmc_ip_address ?? ''),
-      bmcIpAddress2: String(r.bmc_ip_address2 ?? ''),
-      port: Number(r.port) || 22,
-      sshUser: String(r.ssh_user || 'root'),
-      notes: String(r.notes ?? ''),
-      categories: safeJsonParse<string[]>(r.categories_json, []),
-      pingEnabled: Boolean(r.ping_enabled),
-      ignoreHostKey: Boolean(r.ignore_host_key),
-      lastOnlineAt: r.last_online_at ? String(r.last_online_at) : null,
-      sharedWithAll: Boolean(r.shared_with_all),
-      sharedWithUserIds: safeJsonParse<string[]>(r.shared_with_user_ids, []),
-      createdAt: String(r.created_at),
-    }));
+    const servers: UserServer[] = srvRows.map((r) => {
+      const jumpHosts = safeJsonParse<JumpHost[]>(r.jump_hosts_json, []);
+      return {
+        id: String(r.id),
+        userId: String(r.user_id),
+        ownerUsername: String(r.owner_username ?? ''),
+        label: String(r.label),
+        ipAddress: String(r.ip_address),
+        bmcIpAddress: String(r.bmc_ip_address ?? ''),
+        bmcIpAddress2: String(r.bmc_ip_address2 ?? ''),
+        port: Number(r.port) || 22,
+        sshUser: String(r.ssh_user || 'root'),
+        notes: String(r.notes ?? ''),
+        categories: safeJsonParse<string[]>(r.categories_json, []),
+        jumpHosts: Array.isArray(jumpHosts) ? jumpHosts : [],
+        pingEnabled: Array.isArray(jumpHosts) && jumpHosts.length > 0 ? false : Boolean(r.ping_enabled),
+        ignoreHostKey: Boolean(r.ignore_host_key),
+        lastOnlineAt:
+          Array.isArray(jumpHosts) && jumpHosts.length > 0
+            ? null
+            : r.last_online_at
+              ? String(r.last_online_at)
+              : null,
+        sharedWithAll: Boolean(r.shared_with_all),
+        sharedWithUserIds: safeJsonParse<string[]>(r.shared_with_user_ids, []),
+        createdAt: String(r.created_at),
+      };
+    });
 
     const serverCategories: ServerCategory[] = catRows.map((r) => ({
       id: String(r.id),

@@ -275,6 +275,25 @@ pub struct ServerCategory {
     pub created_at: String,
 }
 
+fn default_ssh_port() -> u16 {
+    22
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct JumpHost {
+    #[serde(alias = "ip_address")]
+    pub ip_address: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default, alias = "ssh_user")]
+    pub ssh_user: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, alias = "server_id", skip_serializing_if = "Option::is_none")]
+    pub server_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserServer {
@@ -292,6 +311,8 @@ pub struct UserServer {
     pub ignore_host_key: bool,
     #[serde(default)]
     pub categories: Vec<String>,
+    #[serde(default)]
+    pub jump_hosts: Vec<JumpHost>,
     #[serde(default)]
     pub last_online_at: Option<String>,
     pub shared_with_all: bool,
@@ -717,6 +738,8 @@ pub struct CreateServerRequest {
     pub ignore_host_key: Option<bool>,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
+    #[serde(default, alias = "jump_hosts")]
+    pub jump_hosts: Option<Vec<JumpHost>>,
     #[serde(alias = "shared_with_all")]
     pub shared_with_all: Option<bool>,
     #[serde(alias = "shared_with_user_ids")]
@@ -743,6 +766,8 @@ pub struct UpdateServerRequest {
     pub ignore_host_key: Option<bool>,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
+    #[serde(default, alias = "jump_hosts")]
+    pub jump_hosts: Option<Vec<JumpHost>>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -893,6 +918,8 @@ pub struct ExecuteTarget {
     pub ssh_user: Option<String>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "jump_hosts")]
+    pub jump_hosts: Option<Vec<JumpHost>>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -203,6 +203,14 @@ export interface ServerCategory {
   createdAt: string;
 }
 
+export interface JumpHost {
+  ipAddress: string;
+  port: number;
+  sshUser: string;
+  label?: string;
+  serverId?: string;
+}
+
 export interface UserServer {
   id: string;
   userId: string;
@@ -215,6 +223,7 @@ export interface UserServer {
   sshUser: string;
   notes: string;
   categories?: string[];
+  jumpHosts?: JumpHost[];
   pingEnabled: boolean;
   ignoreHostKey?: boolean;
   lastOnlineAt?: string | null;

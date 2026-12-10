@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
-import { store, type UserServer } from './store.ts';
+import { hasJumpHosts, store, type UserServer } from './store.ts';
 
 export interface ServerPingStatus {
   serverId: string;
@@ -325,10 +325,10 @@ class PingMonitor {
   private refreshPacingStats(cycleStart: number): UserServer[] {
     const cfg = this.getPingConfig();
     const allServers = store.listAllServers();
-    // Only clean up deleted server IDs (preserve manual ping results for auto-ping-disabled servers)
-    const existingIds = new Set(allServers.map((s) => s.id));
+    // Clean up deleted server IDs and any servers reached via jumphosts (never pinged)
+    const pingableIds = new Set(allServers.filter((s) => !hasJumpHosts(s)).map((s) => s.id));
     for (const key of this.statuses.keys()) {
-      if (!existingIds.has(key)) this.statuses.delete(key);
+      if (!pingableIds.has(key)) this.statuses.delete(key);
     }
 
     const dueTargets = allServers
@@ -490,7 +490,9 @@ class PingMonitor {
     }
 
     const servers = store.listAccessibleServers(userId);
-    const baseTargets = singleServerId ? servers.filter((s) => s.id === singleServerId) : servers;
+    const baseTargets = (singleServerId ? servers.filter((s) => s.id === singleServerId) : servers).filter(
+      (s) => !hasJumpHosts(s)
+    );
     const targets = manual ? baseTargets : baseTargets.filter((s) => s.pingEnabled !== false);
 
     const semaphore = new AsyncSemaphore(MAX_CONCURRENT_MANUAL_PINGS);
@@ -553,6 +555,7 @@ class PingMonitor {
     let backoffCount = 0;
 
     for (const srv of servers) {
+      if (hasJumpHosts(srv)) continue;
       const st = this.statuses.get(srv.id);
       if (st) {
         const { backoffActive, effectiveIntervalSec } = st.online

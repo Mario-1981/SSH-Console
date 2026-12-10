@@ -15,6 +15,7 @@ import type {
   DatabaseTableCount,
   ExecutionLog,
   GroupPermissions,
+  JumpHost,
   LoginResponse,
   MariaDbConfigPayload,
   MariaDbTestResult,
@@ -491,6 +492,7 @@ export const api = {
     sshUser: string;
     notes: string;
     categories?: string[];
+    jumpHosts?: JumpHost[];
     pingEnabled?: boolean;
     ignoreHostKey?: boolean;
     sharedWithAll?: boolean;
@@ -512,6 +514,7 @@ export const api = {
       sshUser?: string;
       notes?: string;
       categories?: string[];
+      jumpHosts?: JumpHost[];
       pingEnabled?: boolean;
       ignoreHostKey?: boolean;
     }
@@ -725,7 +728,7 @@ export const api = {
     certificateId: string;
     targets: Array<
       | { serverId: string }
-      | { ipAddress: string; port: number; sshUser: string; ignoreHostKey?: boolean }
+      | { ipAddress: string; port: number; sshUser: string; ignoreHostKey?: boolean; jumpHosts?: JumpHost[] }
     >;
     passphrase?: string;
     workflowVars?: Record<string, string>;
@@ -808,6 +811,7 @@ export const api = {
     port?: number;
     sshUser?: string;
     ignoreHostKey?: boolean;
+    jumpHosts?: JumpHost[];
     certificateId: string;
     passphrase?: string;
     cols: number;
@@ -821,6 +825,7 @@ export const api = {
       serverLabel: string;
       certificateName: string;
       opensshAvailable: boolean;
+      jumpHosts?: JumpHost[];
     }>('/api/shell/ticket', {
       method: 'POST',
       body: JSON.stringify(payload),

@@ -2417,7 +2417,16 @@ async fn api_create_server(
     } else {
         Vec::new()
     };
-    let ping_enabled = req.ping_enabled.unwrap_or(true);
+    let jump_hosts = match req.jump_hosts.as_deref() {
+        Some(raw) => ssh::validate_jump_hosts(raw, &ssh_user)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
+        None => Vec::new(),
+    };
+    let ping_enabled = if !jump_hosts.is_empty() {
+        false
+    } else {
+        req.ping_enabled.unwrap_or(true)
+    };
     let policy = state.db.get_auth_policy();
     if req.ignore_host_key == Some(true) && !policy.allow_insecure_host_key {
         return Err(err_resp(
@@ -2442,19 +2451,24 @@ async fn api_create_server(
             ping_enabled,
             ignore_host_key,
             &categories,
+            &jump_hosts,
             shared_all,
             &shared_ids,
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
-    // Initial-Ping nur auslösen, wenn global, für Benutzer und für diese IP aktiviert
-    if server.ping_enabled && state.db.get_ping_allowed() && user.ping_enabled {
+    // Initial-Ping nur auslösen, wenn kein Jumphost konfiguriert ist und Ping global/Benutzer/IP aktiv ist
+    if server.jump_hosts.is_empty()
+        && server.ping_enabled
+        && state.db.get_ping_allowed()
+        && user.ping_enabled
+    {
         let bg_state = Arc::clone(&state);
         let bg_srv = server.clone();
         tokio::spawn(async move {
             let prev_ok = known_last_online_at(&bg_state, &bg_srv).await;
             let st = ping::check_server_reachability(&bg_srv, prev_ok).await;
-            if bg_state.db.get_ping_allowed() && bg_srv.ping_enabled {
+            if bg_state.db.get_ping_allowed() && bg_srv.ping_enabled && bg_srv.jump_hosts.is_empty() {
                 record_ping_result(&bg_state, &bg_srv, st).await;
             }
         });
@@ -2524,7 +2538,22 @@ async fn api_update_server(
         .unwrap_or(existing.label);
     let port = req.port.unwrap_or(existing.port).clamp(1, 65535);
     let notes = req.notes.unwrap_or(existing.notes);
-    let ping_enabled = req.ping_enabled.unwrap_or(existing.ping_enabled);
+    let jump_hosts = match req.jump_hosts.as_deref() {
+        Some(raw) => ssh::validate_jump_hosts(raw, &ssh_user)
+            .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
+        None => existing.jump_hosts,
+    };
+    if !jump_hosts.is_empty() && req.ping_enabled == Some(true) {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Ping kann für Server, die über einen Jumphost erreicht werden, nicht aktiviert werden.",
+        ));
+    }
+    let ping_enabled = if !jump_hosts.is_empty() {
+        false
+    } else {
+        req.ping_enabled.unwrap_or(existing.ping_enabled)
+    };
     let policy = state.db.get_auth_policy();
     if req.ignore_host_key == Some(true)
         && !existing.ignore_host_key
@@ -2553,17 +2582,21 @@ async fn api_update_server(
             ping_enabled,
             ignore_host_key,
             &categories,
+            &jump_hosts,
         )
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .ok_or_else(|| err_resp(StatusCode::FORBIDDEN, "Server konnte nicht aktualisiert werden."))?;
 
-    if updated.ping_enabled && state.db.get_ping_allowed() && user.ping_enabled {
+    if !updated.jump_hosts.is_empty() {
+        let mut guard = state.ping.write().await;
+        guard.statuses.remove(&updated.id);
+    } else if updated.ping_enabled && state.db.get_ping_allowed() && user.ping_enabled {
         let bg_state = Arc::clone(&state);
         let bg_srv = updated.clone();
         tokio::spawn(async move {
             let prev_ok = known_last_online_at(&bg_state, &bg_srv).await;
             let st = ping::check_server_reachability(&bg_srv, prev_ok).await;
-            if bg_state.db.get_ping_allowed() && bg_srv.ping_enabled {
+            if bg_state.db.get_ping_allowed() && bg_srv.ping_enabled && bg_srv.jump_hosts.is_empty() {
                 record_ping_result(&bg_state, &bg_srv, st).await;
             }
         });
@@ -2730,8 +2763,11 @@ async fn api_bulk_update_servers(
         let bg_servers = updated.clone();
         tokio::spawn(async move {
             for srv in bg_servers {
-                if !bg_state.db.get_ping_allowed() || !srv.ping_enabled {
+                if !bg_state.db.get_ping_allowed() {
                     break;
+                }
+                if !srv.ping_enabled || !srv.jump_hosts.is_empty() {
+                    continue;
                 }
                 let prev_ok = known_last_online_at(&bg_state, &srv).await;
                 let st = ping::check_server_reachability(&srv, prev_ok).await;
@@ -5292,7 +5328,7 @@ async fn api_shell_ticket(
         })?;
 
     let policy = state.db.get_auth_policy();
-    let (target_ip, target_port, ssh_user, server_label, ignore_host_key) =
+    let (target_ip, target_port, ssh_user, server_label, ignore_host_key, jump_hosts) =
         if let Some(server_id) = req
             .server_id
             .as_deref()
@@ -5327,6 +5363,7 @@ async fn api_shell_ticket(
                 effective_user,
                 srv.label,
                 effective_ignore,
+                srv.jump_hosts,
             )
         } else {
             require_perm(
@@ -5352,7 +5389,12 @@ async fn api_shell_ticket(
             }
             let effective_ignore =
                 policy.allow_insecure_host_key && req.ignore_host_key.unwrap_or(false);
-            (ip.clone(), port, valid_user, ip, effective_ignore)
+            let custom_jumps = match req.jump_hosts.as_deref() {
+                Some(raw) => ssh::validate_jump_hosts(raw, &valid_user)
+                    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
+                None => Vec::new(),
+            };
+            (ip.clone(), port, valid_user, ip, effective_ignore, custom_jumps)
         };
 
     let token = state
@@ -5370,6 +5412,7 @@ async fn api_shell_ticket(
                 .filter(|p| !p.is_empty())
                 .map(zeroize::Zeroizing::new),
             ignore_host_key,
+            jump_hosts: jump_hosts.clone(),
             cols: req.cols.unwrap_or(100),
             rows: req.rows.unwrap_or(30),
             expires_at: std::time::Instant::now(),
@@ -5382,6 +5425,7 @@ async fn api_shell_ticket(
         target_port,
         ssh_user,
         server_label,
+        jump_hosts,
         certificate_name: cert.name,
         openssh_available: Path::new("/usr/bin/ssh").exists(),
     }))
@@ -5501,7 +5545,7 @@ async fn api_execute(
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?,
     );
 
-    let mut resolved_targets: Vec<(String, u16, String, String, bool)> =
+    let mut resolved_targets: Vec<(String, u16, String, String, bool, Vec<models::JumpHost>)> =
         Vec::with_capacity(req.targets.len());
     for target in req.targets {
         let resolved = if let Some(srv_id) = target.server_id {
@@ -5516,6 +5560,7 @@ async fn api_execute(
                 srv.ssh_user,
                 srv.label,
                 policy.allow_insecure_host_key && srv.ignore_host_key,
+                srv.jump_hosts,
             )
         } else {
             let ip = ssh::validate_ip(target.ip_address.as_deref().unwrap_or(""))
@@ -5527,7 +5572,12 @@ async fn api_execute(
             let lbl = ip.clone();
             let ignore =
                 policy.allow_insecure_host_key && target.ignore_host_key.unwrap_or(false);
-            (ip, target.port.unwrap_or(22), ssh_u, lbl, ignore)
+            let jumps = match target.jump_hosts.as_deref() {
+                Some(raw) => ssh::validate_jump_hosts(raw, &ssh_u)
+                    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
+                None => Vec::new(),
+            };
+            (ip, target.port.unwrap_or(22), ssh_u, lbl, ignore, jumps)
         };
         resolved_targets.push(resolved);
     }
@@ -5539,7 +5589,7 @@ async fn api_execute(
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SSH_JOBS));
 
     let mut handles = Vec::with_capacity(resolved_targets.len());
-    for (ip, port, ssh_user, label, ignore_host_key) in resolved_targets {
+    for (ip, port, ssh_user, label, ignore_host_key, jump_hosts) in resolved_targets {
         let st = Arc::clone(&state);
         let sem = Arc::clone(&semaphore);
         let cmd_ref = Arc::clone(&cmd);
@@ -5570,6 +5620,7 @@ async fn api_execute(
                 port,
                 &ssh_user,
                 &label,
+                &jump_hosts,
                 &cmd_ref,
                 &cert_ref,
                 plain_key,
@@ -5704,6 +5755,9 @@ fn is_status_due_for_cycle(
 }
 
 async fn record_ping_result(state: &SharedState, srv: &UserServer, mut status: ServerPingStatus) {
+    if !srv.jump_hosts.is_empty() {
+        return;
+    }
     if status.online {
         let _ = state.db.record_server_last_online(&srv.id, &status.checked_at);
     }
@@ -5738,6 +5792,10 @@ async fn ping_servers_bounded(
     stagger_ms: u64,
     require_auto_ping: bool,
 ) {
+    let targets: Vec<UserServer> = targets
+        .into_iter()
+        .filter(|s| s.jump_hosts.is_empty())
+        .collect();
     if targets.is_empty() {
         return;
     }
@@ -5791,6 +5849,9 @@ async fn build_dashboard_status_json(
     let mut backoff_count: usize = 0;
 
     for srv in servers {
+        if !srv.jump_hosts.is_empty() {
+            continue;
+        }
         if let Some(st) = guard.statuses.get(&srv.id) {
             let mut merged = st.clone();
             if merged.last_online_at.is_none() {
@@ -5861,14 +5922,26 @@ async fn api_dashboard_ping(
         .list_accessible_servers(&user.id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     if let Some(ref id) = req.server_id {
-        if !servers.iter().any(|s| s.id == *id) {
+        let Some(target) = servers.iter().find(|s| s.id == *id) else {
             return Err(err_resp(StatusCode::NOT_FOUND, "Server nicht gefunden."));
+        };
+        if !target.jump_hosts.is_empty() {
+            return Err(err_resp(
+                StatusCode::BAD_REQUEST,
+                "Server, die über einen Jumphost erreicht werden, können nicht angepingt werden.",
+            ));
         }
     }
-    // Manuelles Prüfen funktioniert immer, auch wenn regelmäßiger Auto-Ping deaktiviert ist
+    // Manuelles Prüfen funktioniert immer für Direkt-Server; Jumphost-Server werden niemals angepingt
     let targets: Vec<UserServer> = match req.server_id {
-        Some(ref id) => servers.into_iter().filter(|s| s.id == *id).collect(),
-        None => servers,
+        Some(ref id) => servers
+            .into_iter()
+            .filter(|s| s.id == *id && s.jump_hosts.is_empty())
+            .collect(),
+        None => servers
+            .into_iter()
+            .filter(|s| s.jump_hosts.is_empty())
+            .collect(),
     };
 
     let stagger_ms = if targets.len() > 20 {
@@ -5898,8 +5971,10 @@ async fn api_user_ping_settings(
         let uid = updated_user.id.clone();
         tokio::spawn(async move {
             if let Ok(servers) = bg_state.db.list_accessible_servers(&uid) {
-                let targets: Vec<UserServer> =
-                    servers.into_iter().filter(|s| s.ping_enabled).collect();
+                let targets: Vec<UserServer> = servers
+                    .into_iter()
+                    .filter(|s| s.ping_enabled && s.jump_hosts.is_empty())
+                    .collect();
                 let stagger_ms = if targets.len() > 20 {
                     MANUAL_PING_STAGGER_MS
                 } else {
@@ -6065,6 +6140,7 @@ async fn api_execute_batch(
                 srv.port,
                 &srv.ssh_user,
                 &srv.label,
+                &srv.jump_hosts,
                 &cmd,
                 &cert_ref,
                 plain_key,
@@ -6326,6 +6402,7 @@ async fn api_execute_batch_async(
                             srv.port,
                             &srv.ssh_user,
                             &srv.label,
+                            &srv.jump_hosts,
                             &cmd,
                             &cert_ref,
                             plain_key,
@@ -6912,11 +6989,15 @@ async fn main() {
                 let now = Utc::now();
                 let now_epoch_ms = now.timestamp_millis();
                 let next = now + chrono::Duration::seconds(interval_sec as i64);
-                let existing_ids: HashSet<String> = servers.iter().map(|s| s.id.clone()).collect();
+                let pingable_ids: HashSet<String> = servers
+                    .iter()
+                    .filter(|s| s.jump_hosts.is_empty())
+                    .map(|s| s.id.clone())
+                    .collect();
                 let mut targets: Vec<UserServer> = {
                     let mut guard = bg_state.ping.write().await;
-                    // Nur gelöschte Server entfernen; manuelle Ping-Ergebnisse bleiben erhalten
-                    guard.statuses.retain(|k, _| existing_ids.contains(k));
+                    // Gelöschte sowie Jumphost-Server aus dem Ping-Cache entfernen
+                    guard.statuses.retain(|k, _| pingable_ids.contains(k));
                     let due: Vec<UserServer> = servers
                         .into_iter()
                         .filter(|s| {

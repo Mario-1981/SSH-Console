@@ -5,7 +5,7 @@ use crate::mariadb::{
 use crate::models::{
     AdminAuthSettingsPatchRequest, AuthPolicySettings, CertInspection, CertificateAuthorityPublic,
     CertificateAutoRenewConfig, CommandStep, DatabaseStatusResponse, DatabaseTableCount,
-    ExecutionLog, GroupPermissions, MariaDbConfigInput, MariaDbConfigPublic, MariaDbTestResponse,
+    ExecutionLog, GroupPermissions, JumpHost, MariaDbConfigInput, MariaDbConfigPublic, MariaDbTestResponse,
     MigrateDatabaseRequest, MigrateDatabaseResult, ServerCategory, SshCommand,
     StoredCertificateAuthorityForEdit, StoredCertificateForEdit, StoredCertificateForSigning,
     UserApiKeyPublic, UserCertificatePublic, UserCertificateSecret, UserGroup, UserPublic,
@@ -235,6 +235,7 @@ impl Database {
                 ping_enabled INTEGER NOT NULL DEFAULT 1,
                 ignore_host_key INTEGER NOT NULL DEFAULT 0,
                 categories_json TEXT NOT NULL DEFAULT '[]',
+                jump_hosts_json TEXT NOT NULL DEFAULT '[]',
                 last_online_at TEXT,
                 shared_with_all INTEGER NOT NULL DEFAULT 0,
                 shared_with_user_ids TEXT NOT NULL DEFAULT '[]',
@@ -356,6 +357,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE user_servers ADD COLUMN categories_json TEXT NOT NULL DEFAULT '[]'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE user_servers ADD COLUMN jump_hosts_json TEXT NOT NULL DEFAULT '[]'",
             [],
         );
         let _ = conn.execute(
@@ -925,7 +930,7 @@ impl Database {
     }
 
     pub fn should_ping_server(&self, server: &UserServer) -> bool {
-        if !self.get_ping_allowed() || !server.ping_enabled {
+        if !server.jump_hosts.is_empty() || !self.get_ping_allowed() || !server.ping_enabled {
             return false;
         }
         let Ok(users) = self.list_users() else {
@@ -2200,7 +2205,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, shared_with_all, shared_with_user_ids, created_at, last_online_at
+                "SELECT id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, shared_with_all, shared_with_user_ids, created_at, last_online_at, jump_hosts_json
                  FROM user_servers ORDER BY label ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -2213,6 +2218,10 @@ impl Database {
                 let shared_json: String = r.get(14)?;
                 let shared_with_user_ids: Vec<String> =
                     serde_json::from_str(&shared_json).unwrap_or_default();
+                let jump_hosts_json: String = r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".to_string());
+                let jump_hosts: Vec<JumpHost> =
+                    serde_json::from_str(&jump_hosts_json).unwrap_or_default();
+                let has_jumps = !jump_hosts.is_empty();
                 Ok(UserServer {
                     id: r.get(0)?,
                     user_id: r.get(1)?,
@@ -2224,10 +2233,11 @@ impl Database {
                     port: r.get::<_, i64>(7)? as u16,
                     ssh_user: r.get(8)?,
                     notes: r.get(9)?,
-                    ping_enabled: r.get::<_, i64>(10)? == 1,
+                    ping_enabled: if has_jumps { false } else { r.get::<_, i64>(10)? == 1 },
                     ignore_host_key: r.get::<_, i64>(11)? == 1,
                     categories,
-                    last_online_at: r.get(16)?,
+                    jump_hosts,
+                    last_online_at: if has_jumps { None } else { r.get(16)? },
                     shared_with_all: r.get::<_, i64>(13)? == 1,
                     shared_with_user_ids,
                     created_at: r.get(15)?,
@@ -2269,6 +2279,7 @@ impl Database {
         ping_enabled: bool,
         ignore_host_key: bool,
         categories: &[String],
+        jump_hosts: &[JumpHost],
         shared_with_all: bool,
         shared_with_user_ids: &[String],
     ) -> Result<UserServer, String> {
@@ -2277,6 +2288,13 @@ impl Database {
         let now = Utc::now().to_rfc3339();
         let clean_categories = Self::normalize_server_categories(categories);
         let categories_json = serde_json::to_string(&clean_categories).map_err(|e| e.to_string())?;
+        let jump_hosts_vec = jump_hosts.to_vec();
+        let jump_hosts_json = serde_json::to_string(&jump_hosts_vec).map_err(|e| e.to_string())?;
+        let effective_ping = if !jump_hosts_vec.is_empty() {
+            false
+        } else {
+            ping_enabled
+        };
         let clean_shared: Vec<String> = if shared_with_all {
             vec![]
         } else {
@@ -2284,8 +2302,8 @@ impl Database {
         };
         let shared_json = serde_json::to_string(&clean_shared).map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO user_servers (id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, shared_with_all, shared_with_user_ids, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+            "INSERT INTO user_servers (id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, jump_hosts_json, shared_with_all, shared_with_user_ids, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
             params![
                 id,
                 user_id,
@@ -2297,9 +2315,10 @@ impl Database {
                 port as i64,
                 ssh_user,
                 notes,
-                if ping_enabled { 1i64 } else { 0i64 },
+                if effective_ping { 1i64 } else { 0i64 },
                 if ignore_host_key { 1i64 } else { 0i64 },
                 categories_json,
+                jump_hosts_json,
                 if shared_with_all { 1i64 } else { 0i64 },
                 shared_json,
                 now
@@ -2318,9 +2337,10 @@ impl Database {
             port,
             ssh_user: ssh_user.to_string(),
             notes: notes.to_string(),
-            ping_enabled,
+            ping_enabled: effective_ping,
             ignore_host_key,
             categories: clean_categories,
+            jump_hosts: jump_hosts_vec,
             last_online_at: None,
             shared_with_all,
             shared_with_user_ids: clean_shared,
@@ -2343,17 +2363,21 @@ impl Database {
         ping_enabled: bool,
         ignore_host_key: bool,
         categories: &[String],
+        jump_hosts: &[JumpHost],
     ) -> Result<Option<UserServer>, String> {
         let clean_categories = Self::normalize_server_categories(categories);
         let categories_json = serde_json::to_string(&clean_categories).map_err(|e| e.to_string())?;
+        let jump_hosts_json = serde_json::to_string(jump_hosts).map_err(|e| e.to_string())?;
+        let has_jumps = !jump_hosts.is_empty();
+        let effective_ping = if has_jumps { false } else { ping_enabled };
         {
             let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
             let changed = conn
                 .execute(
                     "UPDATE user_servers
-                     SET label = ?1, ip_address = ?2, bmc_ip_address = ?3, bmc_ip_address2 = ?4, port = ?5, ssh_user = ?6, notes = ?7, ping_enabled = ?8, ignore_host_key = ?9, categories_json = ?10,
-                         last_online_at = CASE WHEN ip_address != ?2 THEN NULL ELSE last_online_at END
-                     WHERE id = ?11 AND user_id = ?12",
+                     SET label = ?1, ip_address = ?2, bmc_ip_address = ?3, bmc_ip_address2 = ?4, port = ?5, ssh_user = ?6, notes = ?7, ping_enabled = ?8, ignore_host_key = ?9, categories_json = ?10, jump_hosts_json = ?11,
+                         last_online_at = CASE WHEN ip_address != ?2 OR ?12 = 1 THEN NULL ELSE last_online_at END
+                     WHERE id = ?13 AND user_id = ?14",
                     params![
                         label,
                         ip,
@@ -2362,9 +2386,11 @@ impl Database {
                         port as i64,
                         ssh_user,
                         notes,
-                        if ping_enabled { 1i64 } else { 0i64 },
+                        if effective_ping { 1i64 } else { 0i64 },
                         if ignore_host_key { 1i64 } else { 0i64 },
                         categories_json,
+                        jump_hosts_json,
+                        if has_jumps { 1i64 } else { 0i64 },
                         id,
                         owner_user_id
                     ],
@@ -2478,25 +2504,29 @@ impl Database {
             None
         };
 
-        let mut verified_targets: Vec<(String, String)> = Vec::new();
+        let mut verified_targets: Vec<(String, String, bool)> = Vec::new();
         {
             let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
             for id in &unique_ids {
-                let row_opt: Option<(String, String)> = conn
+                let row_opt: Option<(String, String, Option<String>)> = conn
                     .query_row(
-                        "SELECT user_id, categories_json FROM user_servers WHERE id = ?1",
+                        "SELECT user_id, categories_json, jump_hosts_json FROM user_servers WHERE id = ?1",
                         params![id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                     )
                     .optional()
                     .map_err(|e| e.to_string())?;
-                let Some((found_owner, existing_cats_json)) = row_opt else {
+                let Some((found_owner, existing_cats_json, existing_jumps_json)) = row_opt else {
                     continue;
                 };
                 if found_owner != owner_user_id {
                     return Err("Sie können nur selbst angelegte Server (IPs) bearbeiten.".into());
                 }
-                verified_targets.push((id.clone(), existing_cats_json));
+                let jumps: Vec<JumpHost> = existing_jumps_json
+                    .as_deref()
+                    .and_then(|j| serde_json::from_str(j).ok())
+                    .unwrap_or_default();
+                verified_targets.push((id.clone(), existing_cats_json, !jumps.is_empty()));
             }
             if verified_targets.is_empty() {
                 return Err("Keine passenden eigenen Server gefunden.".into());
@@ -2504,11 +2534,13 @@ impl Database {
             if matches!(categories_action, Some("add") | Some("replace")) && !norm_cats.is_empty() {
                 Self::ensure_user_categories_locked(&conn, owner_user_id, &norm_cats)?;
             }
-            for (id, existing_cats_json) in &verified_targets {
+            for (id, existing_cats_json, has_jumps) in &verified_targets {
                 if let Some(ping) = ping_enabled {
+                    // Server über Jumphost dürfen niemals angepingt werden
+                    let effective_ping = if *has_jumps { 0i64 } else if ping { 1i64 } else { 0i64 };
                     conn.execute(
                         "UPDATE user_servers SET ping_enabled = ?1 WHERE id = ?2 AND user_id = ?3",
-                        params![if ping { 1i64 } else { 0i64 }, id, owner_user_id],
+                        params![effective_ping, id, owner_user_id],
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -2552,7 +2584,7 @@ impl Database {
             }
         }
         let mut out = Vec::with_capacity(verified_targets.len());
-        for (id, _) in verified_targets {
+        for (id, _, _) in verified_targets {
             if let Some(srv) = self.get_accessible_server(&id, owner_user_id)? {
                 out.push(srv);
             }

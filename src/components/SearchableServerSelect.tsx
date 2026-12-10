@@ -1,7 +1,8 @@
 import React, { useEffect, useId, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Route, Search, X } from 'lucide-react';
 import { useI18n } from '../i18n';
 import type { UserServer } from '../types';
+import { formatJumpChainCompact, hasJumpHosts } from './JumpHostChainEditor';
 
 interface SearchableServerSelectProps {
   id?: string;
@@ -37,8 +38,11 @@ export function SearchableServerSelect({
   );
 
   const formatServerSummary = (srv: UserServer): string => {
+    const hopSuffix = hasJumpHosts(srv)
+      ? ` · via ${formatJumpChainCompact(srv.jumpHosts)}`
+      : '';
     const sharedSuffix = srv.userId !== currentUserId ? tr(' · Geteilt', ' · Shared') : '';
-    return `${srv.label} — ${srv.ipAddress}:${srv.port}${sharedSuffix}`;
+    return `${srv.label} — ${srv.ipAddress}:${srv.port}${hopSuffix}${sharedSuffix}`;
   };
 
   const filteredServers = useMemo(() => {
@@ -48,6 +52,9 @@ export function SearchableServerSelect({
     return servers.filter((srv) => {
       const sharedTags = srv.userId !== currentUserId ? 'geteilt shared' : '';
       const categoryText = Array.isArray(srv.categories) ? srv.categories.join(' ') : '';
+      const jumpText = Array.isArray(srv.jumpHosts)
+        ? srv.jumpHosts.map((h) => `${h.label ?? ''} ${h.ipAddress} ${h.sshUser} jumphost`).join(' ')
+        : '';
       const haystack = [
         srv.label,
         srv.ipAddress,
@@ -57,6 +64,7 @@ export function SearchableServerSelect({
         srv.bmcIpAddress,
         srv.bmcIpAddress2,
         categoryText,
+        jumpText,
         srv.notes,
         srv.ownerUsername,
         sharedTags,
@@ -305,6 +313,14 @@ export function SearchableServerSelect({
                           </>
                         )}
                       </div>
+                      {hasJumpHosts(srv) && (
+                        <div className="flex items-center gap-1 text-[11px] text-blue-700 dark:text-blue-400 truncate">
+                          <Route className="w-3 h-3 shrink-0" aria-hidden="true" />
+                          <span className="truncate font-mono">
+                            via {formatJumpChainCompact(srv.jumpHosts)}
+                          </span>
+                        </div>
+                      )}
                       {notesPreview && (
                         <p className="text-[11px] text-slate-400 dark:text-slate-500 truncate">
                           {notesPreview}

@@ -1,4 +1,4 @@
-use crate::models::{ExecutionLog, UserCertificateSecret};
+use crate::models::{ExecutionLog, JumpHost, UserCertificateSecret};
 use crate::AppState;
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
@@ -29,6 +29,7 @@ pub struct ShellTicket {
     pub certificate_id: String,
     pub passphrase: Option<Zeroizing<String>>,
     pub ignore_host_key: bool,
+    pub jump_hosts: Vec<JumpHost>,
     pub cols: u16,
     pub rows: u16,
     pub expires_at: Instant,
@@ -76,6 +77,8 @@ pub struct ShellTicketRequest {
     pub ssh_user: Option<String>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "jump_hosts")]
+    pub jump_hosts: Option<Vec<JumpHost>>,
     pub certificate_id: String,
     #[serde(default, alias = "key_passphrase", alias = "keyPassphrase")]
     pub passphrase: Option<String>,
@@ -91,6 +94,7 @@ pub struct ShellTicketResponse {
     pub target_port: u16,
     pub ssh_user: String,
     pub server_label: String,
+    pub jump_hosts: Vec<JumpHost>,
     pub certificate_name: String,
     pub openssh_available: bool,
 }
@@ -191,11 +195,13 @@ pub async fn handle_ssh_websocket(
     let cert_path = tmp_dir.path().join("zertifikat-cert.pub");
     let pass_path = tmp_dir.path().join("passphrase");
     let askpass_path = tmp_dir.path().join("askpass.sh");
+    let ssh_config_path = tmp_dir.path().join("ssh_config");
     let has_cert = !cert.certificate.trim().is_empty();
     let effective_pass = passphrase_plain.as_deref().filter(|p| !p.is_empty());
 
     let wipe_secrets = || {
         let _ = fs::write(&key_path, vec![0u8; private_key_plain.len()]);
+        let _ = fs::remove_file(&ssh_config_path);
         if pass_path.exists() {
             let len = effective_pass.map(|p| p.len()).unwrap_or(16).max(16);
             let _ = fs::write(&pass_path, vec![0u8; len]);
@@ -316,6 +322,13 @@ pub async fn handle_ssh_websocket(
         }
     };
 
+    let proxy_jump_spec = crate::ssh::format_proxy_jump_spec(&ticket.jump_hosts);
+    let jump_display = if proxy_jump_spec.is_empty() {
+        String::new()
+    } else {
+        format!(" -J {proxy_jump_spec}")
+    };
+
     let host_key_display = if ticket.ignore_host_key {
         "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
     } else {
@@ -324,12 +337,12 @@ pub async fn handle_ssh_websocket(
 
     let ssh_invocation = if has_cert {
         format!(
-            "ssh -tt -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {host_key_display} -p {} {}@{}",
+            "ssh -tt -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {host_key_display}{jump_display} -p {} {}@{}",
             ticket.port, ticket.ssh_user, ticket.ip_address
         )
     } else {
         format!(
-            "ssh -tt -i zertifikat -o IdentitiesOnly=yes {host_key_display} -p {} {}@{}",
+            "ssh -tt -i zertifikat -o IdentitiesOnly=yes {host_key_display}{jump_display} -p {} {}@{}",
             ticket.port, ticket.ssh_user, ticket.ip_address
         )
     };
@@ -348,48 +361,82 @@ pub async fn handle_ssh_websocket(
             .env("TRIXIESSH_PASS_FILE", &pass_path);
     }
 
-    cmd.arg("-tt")
-        .arg("-i")
-        .arg(&key_path);
+    if !proxy_jump_spec.is_empty() {
+        let cfg_path = match crate::ssh::write_ephemeral_ssh_config(
+            tmp_dir.path(),
+            &key_path,
+            if has_cert { Some(cert_path.as_path()) } else { None },
+            ticket.ignore_host_key,
+            known_hosts_path.as_deref(),
+            effective_pass.is_some(),
+            true,
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                wipe_secrets();
+                let _ = ws_tx
+                    .send(Message::Text(
+                        json!({ "type": "error", "message": e }).to_string(),
+                    ))
+                    .await;
+                return;
+            }
+        };
+        cmd.arg("-tt")
+            .arg("-F")
+            .arg(&cfg_path)
+            .arg("-o")
+            .arg(format!("ProxyJump={proxy_jump_spec}"))
+            .arg("-p")
+            .arg(ticket.port.to_string())
+            .arg(format!("{}@{}", ticket.ssh_user, ticket.ip_address))
+            .stdin(Stdio::from(stdin_fd))
+            .stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(slave_file));
+    } else {
+        cmd.arg("-tt")
+            .arg("-i")
+            .arg(&key_path);
 
-    if has_cert {
+        if has_cert {
+            cmd.arg("-o")
+                .arg(format!("CertificateFile={}", cert_path.display()));
+        }
+
         cmd.arg("-o")
-            .arg(format!("CertificateFile={}", cert_path.display()));
+            .arg("IdentitiesOnly=yes")
+            .arg("-o")
+            .arg("PasswordAuthentication=no")
+            .arg("-o")
+            .arg("KbdInteractiveAuthentication=no");
+
+        if ticket.ignore_host_key {
+            cmd.arg("-o")
+                .arg("StrictHostKeyChecking=no")
+                .arg("-o")
+                .arg("UserKnownHostsFile=/dev/null");
+        } else if let Some(ref kh_path) = known_hosts_path {
+            cmd.arg("-o")
+                .arg("StrictHostKeyChecking=accept-new")
+                .arg("-o")
+                .arg(format!("UserKnownHostsFile={}", kh_path.display()))
+                .arg("-o")
+                .arg("HashKnownHosts=no");
+        }
+
+        cmd.arg("-o")
+            .arg("ConnectTimeout=10")
+            .arg("-o")
+            .arg("ServerAliveInterval=30")
+            .arg("-o")
+            .arg("ServerAliveCountMax=3")
+            .arg("-p")
+            .arg(ticket.port.to_string())
+            .arg(format!("{}@{}", ticket.ssh_user, ticket.ip_address))
+            .stdin(Stdio::from(stdin_fd))
+            .stdout(Stdio::from(stdout_fd))
+            .stderr(Stdio::from(slave_file));
     }
-
-    cmd.arg("-o")
-        .arg("IdentitiesOnly=yes")
-        .arg("-o")
-        .arg("PasswordAuthentication=no")
-        .arg("-o")
-        .arg("KbdInteractiveAuthentication=no");
-
-    if ticket.ignore_host_key {
-        cmd.arg("-o")
-            .arg("StrictHostKeyChecking=no")
-            .arg("-o")
-            .arg("UserKnownHostsFile=/dev/null");
-    } else if let Some(ref kh_path) = known_hosts_path {
-        cmd.arg("-o")
-            .arg("StrictHostKeyChecking=accept-new")
-            .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", kh_path.display()))
-            .arg("-o")
-            .arg("HashKnownHosts=no");
-    }
-
-    cmd.arg("-o")
-        .arg("ConnectTimeout=10")
-        .arg("-o")
-        .arg("ServerAliveInterval=30")
-        .arg("-o")
-        .arg("ServerAliveCountMax=3")
-        .arg("-p")
-        .arg(ticket.port.to_string())
-        .arg(format!("{}@{}", ticket.ssh_user, ticket.ip_address))
-        .stdin(Stdio::from(stdin_fd))
-        .stdout(Stdio::from(stdout_fd))
-        .stderr(Stdio::from(slave_file));
 
     unsafe {
         cmd.pre_exec(|| {
@@ -435,6 +482,7 @@ pub async fn handle_ssh_websocket(
                 "type": "ready",
                 "mode": "openssh-live",
                 "target": format!("{}@{}:{}", ticket.ssh_user, ticket.ip_address, ticket.port),
+                "jumpHosts": &ticket.jump_hosts,
                 "certificateName": cert.name,
             })
             .to_string(),

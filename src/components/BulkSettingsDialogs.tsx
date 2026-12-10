@@ -17,6 +17,7 @@ import {
 import { translateCategory, useI18n } from '../i18n';
 import type { ShareableUser, SshCommand, UserServer } from '../types';
 import { SearchableSelect } from './SearchableSelect';
+import { hasJumpHosts } from './JumpHostChainEditor';
 
 type ShareBulkMode = 'unchanged' | 'private' | 'all' | 'selected';
 type TriState = 'unchanged' | 'on' | 'off';
@@ -77,6 +78,8 @@ export function BulkServersDialog({
   const [error, setError] = useState<string | null>(null);
 
   const otherUsers = users.filter((u) => u.id !== currentUserId);
+  const jumpHostCount = selectedServers.filter((s) => hasJumpHosts(s)).length;
+  const allJumpHost = selectedServers.length > 0 && jumpHostCount === selectedServers.length;
 
   const allCategoryChoices = Array.from(
     new Map(
@@ -274,26 +277,51 @@ export function BulkServersDialog({
                   { id: 'on', label: tr('Ping an (Aktiv)', 'Ping On'), icon: Activity },
                   { id: 'off', label: tr('Ping aus', 'Ping Off'), icon: Ban },
                 ] as const
-              ).map((opt) => (
-                <button
-                  key={opt.id}
-                  type="button"
-                  onClick={() => setPingMode(opt.id)}
-                  className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
-                    pingMode === opt.id
-                      ? opt.id === 'on'
-                        ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 border-emerald-400'
-                        : opt.id === 'off'
-                        ? 'bg-slate-800 dark:bg-slate-700 text-white border-slate-800 dark:border-slate-500'
-                        : 'bg-blue-50 dark:bg-blue-950/40 text-blue-900 dark:text-blue-200 border-blue-400'
-                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
-                  }`}
-                >
-                  {'icon' in opt && <opt.icon className="w-3.5 h-3.5 shrink-0" />}
-                  <span>{opt.label}</span>
-                </button>
-              ))}
+              ).map((opt) => {
+                const isDisabled = opt.id === 'on' && allJumpHost;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    disabled={isDisabled}
+                    onClick={() => setPingMode(opt.id)}
+                    title={
+                      isDisabled
+                        ? tr(
+                            'Für Server über Jumphost ist Ping nicht aktivierbar.',
+                            'Ping cannot be enabled for servers reached via jump host.'
+                          )
+                        : undefined
+                    }
+                    className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md border transition-colors disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer ${
+                      pingMode === opt.id
+                        ? opt.id === 'on'
+                          ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-900 dark:text-emerald-200 border-emerald-400'
+                          : opt.id === 'off'
+                          ? 'bg-slate-800 dark:bg-slate-700 text-white border-slate-800 dark:border-slate-500'
+                          : 'bg-blue-50 dark:bg-blue-950/40 text-blue-900 dark:text-blue-200 border-blue-400'
+                        : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                    }`}
+                  >
+                    {'icon' in opt && <opt.icon className="w-3.5 h-3.5 shrink-0" />}
+                    <span>{opt.label}</span>
+                  </button>
+                );
+              })}
             </div>
+            {jumpHostCount > 0 && (
+              <p className="text-[11px] text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 rounded px-2.5 py-1.5">
+                {allJumpHost
+                  ? tr(
+                      'Alle ausgewählten Server werden über Jumphost erreicht. Ping bleibt dauerhaft deaktiviert und ist nicht aktivierbar.',
+                      'All selected servers are reached via jump host. Ping stays permanently disabled and cannot be enabled.'
+                    )
+                  : tr(
+                      `${jumpHostCount} der ausgewählten Server werden über Jumphost erreicht und bleiben automatisch ohne Ping.`,
+                      `${jumpHostCount} of the selected servers are reached via jump host and automatically remain without ping.`
+                    )}
+              </p>
+            )}
           </div>
           )}
 

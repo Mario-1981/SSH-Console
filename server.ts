@@ -35,12 +35,15 @@ import {
 import {
   ADMIN_GROUP_ID,
   decryptSecret,
+  hasJumpHosts,
   normalizeGroupCaAssignments,
+  normalizeJumpHosts,
   store,
   verifyPassword,
   type CertificateAutoRenewConfig,
   type CommandKind,
   type GroupCaAssignment,
+  type JumpHost,
   type PermissionKey,
   type StoredApiKey,
   type StoredCertificateAuthority,
@@ -1954,6 +1957,7 @@ async function startServer() {
         sshUser,
         notes,
         categories,
+        jumpHosts,
         pingEnabled,
         ignoreHostKey,
         sharedWithAll,
@@ -1978,6 +1982,18 @@ async function startServer() {
         res.status(400).json({ error: 'Ungültiger SSH-Benutzername (erlaubt: a-z, 0-9, ., _, -).' });
         return;
       }
+      let cleanJumpHosts: JumpHost[] = [];
+      try {
+        cleanJumpHosts = normalizeJumpHosts(jumpHosts, {
+          strict: true,
+          defaultSshUser: cleanSshUser,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Ungültige Jumphost-Konfiguration.',
+        });
+        return;
+      }
       if (Boolean(ignoreHostKey) && !store.getSettings().allowInsecureHostKey) {
         res.status(403).json({
           error:
@@ -1997,13 +2013,20 @@ async function startServer() {
         sshUser: cleanSshUser,
         notes: typeof notes === 'string' ? notes : '',
         categories: Array.isArray(categories) ? categories : [],
-        pingEnabled: pingEnabled !== undefined ? Boolean(pingEnabled) : true,
+        jumpHosts: cleanJumpHosts,
+        pingEnabled:
+          cleanJumpHosts.length > 0 ? false : pingEnabled !== undefined ? Boolean(pingEnabled) : true,
         ignoreHostKey: Boolean(ignoreHostKey),
         sharedWithAll: canShare ? Boolean(sharedWithAll) : false,
         sharedWithUserIds: canShare && Array.isArray(sharedWithUserIds) ? sharedWithUserIds : [],
       });
-      // Trigger background initial ping only if allowed globally, for user, and for this server
-      if (server.pingEnabled && store.getSettings().pingAllowed && req.user!.pingEnabled !== false) {
+      // Trigger background initial ping only if not behind jumphosts and allowed globally, for user, and for this server
+      if (
+        !hasJumpHosts(server) &&
+        server.pingEnabled &&
+        store.getSettings().pingAllowed &&
+        req.user!.pingEnabled !== false
+      ) {
         void pingMonitor.pingUserServers(req.user!.id, server.id);
       }
       res.status(201).json({ server });
@@ -2105,6 +2128,7 @@ async function startServer() {
         sshUser,
         notes,
         categories,
+        jumpHosts,
         pingEnabled,
         ignoreHostKey,
       } = req.body ?? {};
@@ -2138,6 +2162,23 @@ async function startServer() {
         res.status(400).json({ error: 'Ungültiger SSH-Benutzername (erlaubt: a-z, 0-9, ., _, -).' });
         return;
       }
+      let cleanJumpHosts: JumpHost[] | undefined;
+      if (jumpHosts !== undefined) {
+        try {
+          cleanJumpHosts = normalizeJumpHosts(jumpHosts, {
+            strict: true,
+            defaultSshUser:
+              typeof sshUser === 'string' && sshUser.trim()
+                ? sshUser.trim()
+                : req.user!.defaultSshUser,
+          });
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Ungültige Jumphost-Konfiguration.',
+          });
+          return;
+        }
+      }
       if (ignoreHostKey === true && !store.getSettings().allowInsecureHostKey) {
         const existing = store.getAccessibleServer(req.params.id, req.user!.id);
         if (!existing || !existing.ignoreHostKey) {
@@ -2158,10 +2199,13 @@ async function startServer() {
           sshUser: typeof sshUser === 'string' ? sshUser : undefined,
           notes: typeof notes === 'string' ? notes : undefined,
           categories: Array.isArray(categories) ? categories : undefined,
+          jumpHosts: cleanJumpHosts,
           pingEnabled: typeof pingEnabled === 'boolean' ? pingEnabled : undefined,
           ignoreHostKey: typeof ignoreHostKey === 'boolean' ? ignoreHostKey : undefined,
         });
-        if (updated.pingEnabled && store.getSettings().pingAllowed && req.user!.pingEnabled !== false) {
+        if (hasJumpHosts(updated)) {
+          pingMonitor.clearServerStatus(updated.id);
+        } else if (updated.pingEnabled && store.getSettings().pingAllowed && req.user!.pingEnabled !== false) {
           void pingMonitor.pingUserServers(req.user!.id, updated.id);
         }
         res.json({ server: updated });
@@ -4308,6 +4352,7 @@ async function startServer() {
       sshUser: string;
       label: string;
       ignoreHostKey: boolean;
+      jumpHosts: JumpHost[];
     }> = [];
     for (const t of targets) {
       if (typeof t?.serverId === 'string' && t.serverId) {
@@ -4322,6 +4367,7 @@ async function startServer() {
           sshUser: srv.sshUser,
           label: srv.label,
           ignoreHostKey: allowInsecureHostKey && Boolean(srv.ignoreHostKey),
+          jumpHosts: Array.isArray(srv.jumpHosts) ? srv.jumpHosts : [],
         });
       } else {
         const ip = String(t?.ipAddress ?? '').trim();
@@ -4335,12 +4381,25 @@ async function startServer() {
           res.status(400).json({ error: `Ungültiger SSH-Benutzer: "${sshUser}"` });
           return;
         }
+        let targetJumpHosts: JumpHost[] = [];
+        try {
+          targetJumpHosts = normalizeJumpHosts(t?.jumpHosts, {
+            strict: true,
+            defaultSshUser: sshUser,
+          });
+        } catch (err) {
+          res.status(400).json({
+            error: err instanceof Error ? err.message : 'Ungültige Jumphost-Konfiguration.',
+          });
+          return;
+        }
         resolvedTargets.push({
           ipAddress: ip,
           port,
           sshUser,
           label: ip,
           ignoreHostKey: allowInsecureHostKey && Boolean(t?.ignoreHostKey),
+          jumpHosts: targetJumpHosts,
         });
       }
     }
@@ -4355,6 +4414,7 @@ async function startServer() {
           port: target.port,
           sshUser: target.sshUser,
           serverLabel: target.label,
+          jumpHosts: target.jumpHosts,
           command,
           certificate,
           passphrase: suppliedPassphrase,
@@ -4399,6 +4459,10 @@ async function startServer() {
       const srv = store.getAccessibleServer(serverId, req.user!.id);
       if (!srv) {
         res.status(404).json({ error: 'Server nicht gefunden.' });
+        return;
+      }
+      if (hasJumpHosts(srv)) {
+        res.status(400).json({ error: 'Server hinter einem Jumphost können nicht angepingt werden.' });
         return;
       }
     }
@@ -4485,7 +4549,14 @@ async function startServer() {
 
     const allowInsecureHostKey = store.getSettings().allowInsecureHostKey;
     const resolvedJobs: Array<{
-      server: { ipAddress: string; port: number; sshUser: string; label: string; ignoreHostKey: boolean };
+      server: {
+        ipAddress: string;
+        port: number;
+        sshUser: string;
+        label: string;
+        ignoreHostKey: boolean;
+        jumpHosts: JumpHost[];
+      };
       command: NonNullable<ReturnType<typeof store.getCommand>>;
       vars: Record<string, string>;
     }> = [];
@@ -4528,6 +4599,7 @@ async function startServer() {
           sshUser: srv.sshUser,
           label: srv.label,
           ignoreHostKey: allowInsecureHostKey && Boolean(srv.ignoreHostKey),
+          jumpHosts: Array.isArray(srv.jumpHosts) ? srv.jumpHosts : [],
         },
         command: cmd,
         vars: mergedVars,
@@ -4544,6 +4616,7 @@ async function startServer() {
           port: server.port,
           sshUser: server.sshUser,
           serverLabel: server.label,
+          jumpHosts: server.jumpHosts,
           command,
           certificate,
           passphrase: suppliedPassphrase,
@@ -4614,7 +4687,14 @@ async function startServer() {
 
     const allowInsecureHostKey = store.getSettings().allowInsecureHostKey;
     const resolvedJobs: Array<{
-      server: { ipAddress: string; port: number; sshUser: string; label: string; ignoreHostKey: boolean };
+      server: {
+        ipAddress: string;
+        port: number;
+        sshUser: string;
+        label: string;
+        ignoreHostKey: boolean;
+        jumpHosts: JumpHost[];
+      };
       command: NonNullable<ReturnType<typeof store.getCommand>>;
       vars: Record<string, string>;
     }> = [];
@@ -4657,6 +4737,7 @@ async function startServer() {
           sshUser: srv.sshUser,
           label: srv.label,
           ignoreHostKey: allowInsecureHostKey && Boolean(srv.ignoreHostKey),
+          jumpHosts: Array.isArray(srv.jumpHosts) ? srv.jumpHosts : [],
         },
         command: cmd,
         vars: mergedVars,
@@ -4758,7 +4839,7 @@ async function startServer() {
     requireSecurityCompliant,
     requirePermission('useSshShell'),
     (req: AuthedRequest, res) => {
-    const { serverId, ipAddress, port, sshUser, certificateId, passphrase, ignoreHostKey, cols, rows } =
+    const { serverId, ipAddress, port, sshUser, jumpHosts, certificateId, passphrase, ignoreHostKey, cols, rows } =
       req.body ?? {};
     if (typeof certificateId !== 'string' || !certificateId.trim()) {
       res.status(400).json({ error: 'Bitte ein SSH-Zertifikatspaket auswählen.' });
@@ -4777,6 +4858,7 @@ async function startServer() {
     let targetSshUser = req.user!.defaultSshUser || 'root';
     let serverLabel = '';
     let targetIgnoreHostKey = false;
+    let targetJumpHosts: JumpHost[] = [];
 
     if (typeof serverId === 'string' && serverId.trim()) {
       const server = store.getAccessibleServer(serverId.trim(), req.user!.id);
@@ -4789,6 +4871,7 @@ async function startServer() {
       targetSshUser = server.sshUser;
       serverLabel = server.label;
       targetIgnoreHostKey = allowInsecureHostKey && Boolean(server.ignoreHostKey);
+      targetJumpHosts = Array.isArray(server.jumpHosts) ? server.jumpHosts : [];
       if (typeof sshUser === 'string' && sshUser.trim()) {
         if (!validateSshUsername(sshUser)) {
           res.status(400).json({ error: `Ungültiger SSH-Benutzername: ${sshUser}` });
@@ -4812,6 +4895,17 @@ async function startServer() {
           : req.user!.defaultSshUser || 'root';
       if (!validateSshUsername(rawUser)) {
         res.status(400).json({ error: `Ungültiger SSH-Benutzername: ${rawUser}` });
+        return;
+      }
+      try {
+        targetJumpHosts = normalizeJumpHosts(jumpHosts, {
+          strict: true,
+          defaultSshUser: rawUser,
+        });
+      } catch (err) {
+        res.status(400).json({
+          error: err instanceof Error ? err.message : 'Ungültige Jumphost-Konfiguration.',
+        });
         return;
       }
       const parsedPort = Number(port);
@@ -4839,6 +4933,7 @@ async function startServer() {
       ipAddress: targetIp,
       port: targetPort,
       sshUser: targetSshUser,
+      jumpHosts: targetJumpHosts,
       certificateId: certificate.id,
       passphrase: suppliedPassphrase,
       ignoreHostKey: targetIgnoreHostKey,
@@ -4852,6 +4947,7 @@ async function startServer() {
       targetPort,
       sshUser: targetSshUser,
       serverLabel,
+      jumpHosts: targetJumpHosts,
       certificateName: certificate.name,
       opensshAvailable: Boolean(findOpenSshBinary()),
     });

@@ -17,12 +17,20 @@ import {
   Plus,
   X,
   Lock,
+  Route,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import type { ActiveTab, User, UserCertificate, UserServer } from '../types';
+import type { ActiveTab, JumpHost, User, UserCertificate, UserServer } from '../types';
 import { SearchableServerSelect } from './SearchableServerSelect';
 import { SearchableSelect } from './SearchableSelect';
+import {
+  JumpHostChainEditor,
+  type JumpHostChainEditorHandle,
+  formatJumpChainCompact,
+  formatJumpChainFull,
+  hasJumpHosts,
+} from './JumpHostChainEditor';
 
 const MOBILE_TERMINAL_KEYS: Array<{ label: string; data: string; title: string }> = [
   { label: 'Esc', data: '\x1b', title: 'Escape' },
@@ -135,6 +143,7 @@ function SshShellTabPane({
   const [customIp, setCustomIp] = useState('');
   const [customPort, setCustomPort] = useState(22);
   const [customIgnoreHostKey, setCustomIgnoreHostKey] = useState(false);
+  const [customJumpHosts, setCustomJumpHosts] = useState<JumpHost[]>([]);
   const [sshUser, setSshUser] = useState(
     initialServer?.sshUser || user.defaultSshUser || 'root'
   );
@@ -143,6 +152,7 @@ function SshShellTabPane({
 
   const [connState, setConnState] = useState<ConnectionState>('idle');
   const [activeTargetLabel, setActiveTargetLabel] = useState<string>('');
+  const [activeJumpHosts, setActiveJumpHosts] = useState<JumpHost[]>([]);
   const [activeCertLabel, setActiveCertLabel] = useState<string>('');
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [hostKeyNotice, setHostKeyNotice] = useState<string | null>(null);
@@ -155,6 +165,7 @@ function SshShellTabPane({
   const wsRef = useRef<WebSocket | null>(null);
   const pingTimerRef = useRef<number | null>(null);
   const connectAttemptRef = useRef<number>(0);
+  const customJumpEditorRef = useRef<JumpHostChainEditorHandle | null>(null);
   const onSessionEndedRef = useRef(onSessionEnded);
   onSessionEndedRef.current = onSessionEnded;
 
@@ -433,6 +444,21 @@ function SshShellTabPane({
       return;
     }
 
+    let effectiveCustomJumpHosts = customJumpHosts;
+    if (targetMode === 'custom') {
+      const committed = customJumpEditorRef.current?.commitPendingHop();
+      if (committed && !committed.ok) {
+        setError(
+          committed.error ||
+            tr('Ungültiger Jumphost-Eintrag.', 'Invalid jump host entry.')
+        );
+        return;
+      }
+      if (committed) {
+        effectiveCustomJumpHosts = committed.jumpHosts;
+      }
+    }
+
     closeSocket(true);
     const attemptId = ++connectAttemptRef.current;
     setConnState('connecting');
@@ -459,6 +485,9 @@ function SshShellTabPane({
               port: customPort,
               sshUser: sshUser.trim() || user.defaultSshUser || 'root',
               ignoreHostKey: allowInsecureHostKey ? customIgnoreHostKey : false,
+              ...(effectiveCustomJumpHosts.length > 0
+                ? { jumpHosts: effectiveCustomJumpHosts }
+                : {}),
             }),
         certificateId: selectedCertId,
         ...(passToUse ? { passphrase: passToUse } : {}),
@@ -470,15 +499,21 @@ function SshShellTabPane({
         return;
       }
 
+      const resolvedJumpHosts = Array.isArray(ticketRes.jumpHosts) ? ticketRes.jumpHosts : [];
       setActiveTargetLabel(
         `${ticketRes.sshUser}@${ticketRes.targetIp}:${ticketRes.targetPort}`
       );
+      setActiveJumpHosts(resolvedJumpHosts);
       setActiveCertLabel(ticketRes.certificateName);
 
       if (term) {
         term.reset();
+        const jumpSuffix =
+          resolvedJumpHosts.length > 0
+            ? ` via ${formatJumpChainCompact(resolvedJumpHosts)}`
+            : '';
         term.writeln(
-          `\x1b[90mVerbinde zu ${ticketRes.sshUser}@${ticketRes.targetIp}:${ticketRes.targetPort} (${ticketRes.certificateName})...\x1b[0m`
+          `\x1b[90mVerbinde zu ${ticketRes.sshUser}@${ticketRes.targetIp}:${ticketRes.targetPort}${jumpSuffix} (${ticketRes.certificateName})...\x1b[0m`
         );
       }
 
@@ -936,6 +971,35 @@ function SshShellTabPane({
           </div>
         )}
 
+        {/* Jumphost Chain Info (Saved Server) or Editor (Custom IP) */}
+        {targetMode === 'saved' && hasJumpHosts(selectedServer) && (
+          <div className="px-3 py-2 rounded-md bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/60 text-xs flex items-center gap-2 flex-wrap">
+            <Route className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+            <span className="font-medium text-blue-900 dark:text-blue-200">
+              {tr('Jumphost-Route:', 'Jump Host Route:')}
+            </span>
+            <span
+              className="font-mono text-blue-800 dark:text-blue-300"
+              title={formatJumpChainFull(selectedServer?.jumpHosts)}
+            >
+              {formatJumpChainCompact(selectedServer?.jumpHosts)} → {selectedServer?.ipAddress}:{selectedServer?.port}
+            </span>
+          </div>
+        )}
+
+        {targetMode === 'custom' && canUseCustomIp && (
+          <JumpHostChainEditor
+            ref={customJumpEditorRef}
+            compact
+            showPingNotice={false}
+            value={customJumpHosts}
+            onChange={setCustomJumpHosts}
+            savedServers={servers}
+            defaultSshUser={sshUser || user.defaultSshUser || 'root'}
+            disabled={isLive}
+          />
+        )}
+
         <div className="pt-2 border-t border-slate-100 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
           {targetMode === 'custom' ? (
             <label
@@ -1048,6 +1112,18 @@ function SshShellTabPane({
               <>
                 <span aria-hidden="true" className="text-slate-600 dark:text-slate-400">·</span>
                 <span className="font-mono text-slate-200 truncate">{activeTargetLabel}</span>
+              </>
+            )}
+            {activeJumpHosts.length > 0 && (
+              <>
+                <span aria-hidden="true" className="text-slate-600 dark:text-slate-400 hidden md:inline">·</span>
+                <span
+                  className="hidden md:inline-flex items-center gap-1 font-mono text-[11px] text-sky-300 truncate max-w-xs"
+                  title={formatJumpChainFull(activeJumpHosts)}
+                >
+                  <Route className="w-3 h-3 shrink-0" />
+                  <span className="truncate">via {formatJumpChainCompact(activeJumpHosts)}</span>
+                </span>
               </>
             )}
             {activeCertLabel && (

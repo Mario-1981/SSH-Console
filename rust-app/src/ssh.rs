@@ -1,4 +1,4 @@
-use crate::models::{CertInspection, CommandStep, SshCommand, UserCertificateSecret};
+use crate::models::{CertInspection, CommandStep, JumpHost, SshCommand, UserCertificateSecret};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use std::collections::HashMap;
@@ -68,6 +68,142 @@ pub fn validate_ssh_user(user: &str) -> Result<String, String> {
         return Err(format!("Ungültiger SSH-Benutzername: '{trimmed}'"));
     }
     Ok(trimmed.to_string())
+}
+
+pub const MAX_JUMP_HOSTS: usize = 10;
+
+pub fn validate_jump_hosts(
+    raw: &[JumpHost],
+    default_ssh_user: &str,
+) -> Result<Vec<JumpHost>, String> {
+    if raw.len() > MAX_JUMP_HOSTS {
+        return Err(format!(
+            "Maximal {MAX_JUMP_HOSTS} Jumphosts in einer Kette erlaubt."
+        ));
+    }
+    let fallback_user = validate_ssh_user(default_ssh_user).unwrap_or_else(|_| "root".to_string());
+    let mut normalized = Vec::with_capacity(raw.len());
+    for (idx, hop) in raw.iter().enumerate() {
+        let hop_num = idx + 1;
+        let ip_address = validate_ip(&hop.ip_address)
+            .map_err(|e| format!("Jumphost #{hop_num}: {e}"))?;
+        if hop.port == 0 {
+            return Err(format!(
+                "Jumphost #{hop_num}: SSH-Port muss zwischen 1 und 65535 liegen."
+            ));
+        }
+        let user_raw = hop.ssh_user.trim();
+        let ssh_user = if user_raw.is_empty() {
+            fallback_user.clone()
+        } else {
+            validate_ssh_user(user_raw)
+                .map_err(|e| format!("Jumphost #{hop_num}: {e}"))?
+        };
+        let label = hop
+            .label
+            .as_deref()
+            .map(|s| {
+                s.chars()
+                    .filter(|c| !c.is_control())
+                    .collect::<String>()
+                    .trim()
+                    .chars()
+                    .take(80)
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        let server_id = hop
+            .server_id
+            .as_deref()
+            .map(|s| s.trim().chars().take(128).collect::<String>())
+            .filter(|s| !s.is_empty());
+        normalized.push(JumpHost {
+            ip_address,
+            port: hop.port,
+            ssh_user,
+            label,
+            server_id,
+        });
+    }
+    Ok(normalized)
+}
+
+pub fn format_jump_host_endpoint(hop: &JumpHost) -> String {
+    let host_part = if hop.ip_address.contains(':') {
+        format!("[{}]", hop.ip_address)
+    } else {
+        hop.ip_address.clone()
+    };
+    if hop.port != 22 {
+        format!("{}@{}:{}", hop.ssh_user, host_part, hop.port)
+    } else {
+        format!("{}@{}", hop.ssh_user, host_part)
+    }
+}
+
+pub fn format_proxy_jump_spec(jump_hosts: &[JumpHost]) -> String {
+    jump_hosts
+        .iter()
+        .map(format_jump_host_endpoint)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn quote_ssh_config_path(path: &Path) -> String {
+    let s = path.display().to_string().replace('"', "\\\"");
+    format!("\"{s}\"")
+}
+
+/// Schreibt eine temporäre OpenSSH-Konfigurationsdatei (`0600`) mit `Host *`,
+/// sodass Schlüssel, Zertifikat, Host-Key-Richtlinie und Auth-Optionen über `-F`
+/// zuverlässig an alle internen `ProxyJump`-Zwischenhops weitergegeben werden.
+#[allow(clippy::too_many_arguments)]
+pub fn write_ephemeral_ssh_config(
+    temp_dir: &Path,
+    key_path: &Path,
+    cert_path: Option<&Path>,
+    ignore_host_key: bool,
+    known_hosts_path: Option<&Path>,
+    use_askpass: bool,
+    interactive_shell: bool,
+) -> Result<PathBuf, String> {
+    let cfg_path = temp_dir.join("ssh_config");
+    let mut lines: Vec<String> = vec![
+        "Host *".to_string(),
+        format!("  IdentityFile {}", quote_ssh_config_path(key_path)),
+    ];
+    if let Some(cert) = cert_path {
+        lines.push(format!("  CertificateFile {}", quote_ssh_config_path(cert)));
+    }
+    lines.push("  IdentitiesOnly yes".to_string());
+    lines.push("  PasswordAuthentication no".to_string());
+    lines.push("  KbdInteractiveAuthentication no".to_string());
+    if !interactive_shell {
+        if use_askpass {
+            lines.push("  NumberOfPasswordPrompts 1".to_string());
+        } else {
+            lines.push("  BatchMode yes".to_string());
+        }
+    }
+    if ignore_host_key {
+        lines.push("  StrictHostKeyChecking no".to_string());
+        lines.push("  UserKnownHostsFile /dev/null".to_string());
+    } else if let Some(kh) = known_hosts_path {
+        lines.push("  StrictHostKeyChecking accept-new".to_string());
+        lines.push(format!("  UserKnownHostsFile {}", quote_ssh_config_path(kh)));
+        lines.push("  HashKnownHosts no".to_string());
+    }
+    lines.push("  ConnectTimeout 10".to_string());
+    if interactive_shell {
+        lines.push("  ServerAliveInterval 30".to_string());
+        lines.push("  ServerAliveCountMax 3".to_string());
+    }
+    let content = format!("{}\n", lines.join("\n"));
+    fs::write(&cfg_path, content.as_bytes())
+        .map_err(|e| format!("Schreiben von ssh_config fehlgeschlagen: {e}"))?;
+    fs::set_permissions(&cfg_path, fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 für ssh_config fehlgeschlagen: {e}"))?;
+    Ok(cfg_path)
 }
 
 fn ensure_known_hosts_dir(data_dir: &Path) -> Result<PathBuf, String> {
@@ -1017,6 +1153,7 @@ pub async fn run_ssh_command(
     port: u16,
     ssh_user: &str,
     server_label: &str,
+    jump_hosts: &[JumpHost],
     command: &SshCommand,
     cert: &UserCertificateSecret,
     private_key_plain: Zeroizing<Vec<u8>>,
@@ -1072,6 +1209,13 @@ pub async fn run_ssh_command(
             .map_err(|e| format!("chmod 0700 für askpass.sh fehlgeschlagen: {e}"))?;
     }
 
+    let proxy_jump_spec = format_proxy_jump_spec(jump_hosts);
+    let jump_display = if proxy_jump_spec.is_empty() {
+        String::new()
+    } else {
+        format!(" -J {proxy_jump_spec}")
+    };
+
     let host_key_display = if ignore_host_key {
         "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
     } else {
@@ -1085,63 +1229,94 @@ pub async fn run_ssh_command(
 
     let ssh_invocation = if has_cert {
         format!(
-            "ssh -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {mode_display} {host_key_display} -p {port} {ssh_user}@{ip} -- {}",
+            "ssh -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {mode_display} {host_key_display}{jump_display} -p {port} {ssh_user}@{ip} -- {}",
             command.command
         )
     } else {
         format!(
-            "ssh -i zertifikat -o IdentitiesOnly=yes {mode_display} {host_key_display} -p {port} {ssh_user}@{ip} -- {}",
+            "ssh -i zertifikat -o IdentitiesOnly=yes {mode_display} {host_key_display}{jump_display} -p {port} {ssh_user}@{ip} -- {}",
             command.command
         )
     };
 
-    let mut base_args: Vec<String> = vec!["-i".into(), key_path.display().to_string()];
-    if has_cert {
-        base_args.push("-o".into());
-        base_args.push(format!("CertificateFile={}", cert_path.display()));
-    }
-    base_args.push("-o".into());
-    base_args.push("IdentitiesOnly=yes".into());
-    if effective_pass.is_some() {
-        // NumberOfPasswordPrompts muss >= 1 sein, damit OpenSSH SSH_ASKPASS zum Entsperren
-        // passwortgeschützter privater Schlüssel aufruft (PasswordAuthentication bleibt deaktiviert).
-        base_args.push("-o".into());
-        base_args.push("NumberOfPasswordPrompts=1".into());
+    let ssh_config_path: Option<PathBuf>;
+    let base_args: Vec<String> = if !proxy_jump_spec.is_empty() {
+        let cfg_path = write_ephemeral_ssh_config(
+            tmp_dir.path(),
+            &key_path,
+            if has_cert { Some(cert_path.as_path()) } else { None },
+            ignore_host_key,
+            if ignore_host_key {
+                None
+            } else {
+                Some(known_hosts_path)
+            },
+            effective_pass.is_some(),
+            false,
+        )?;
+        let cfg_str = cfg_path.display().to_string();
+        ssh_config_path = Some(cfg_path);
+        vec![
+            "-F".into(),
+            cfg_str,
+            "-o".into(),
+            format!("ProxyJump={proxy_jump_spec}"),
+            "-p".into(),
+            port.to_string(),
+            format!("{ssh_user}@{ip}"),
+            "--".into(),
+        ]
     } else {
-        base_args.push("-o".into());
-        base_args.push("BatchMode=yes".into());
-    }
-    base_args.extend([
-        "-o".into(),
-        "PasswordAuthentication=no".into(),
-        "-o".into(),
-        "KbdInteractiveAuthentication=no".into(),
-    ]);
-    if ignore_host_key {
-        base_args.extend([
+        ssh_config_path = None;
+        let mut args: Vec<String> = vec!["-i".into(), key_path.display().to_string()];
+        if has_cert {
+            args.push("-o".into());
+            args.push(format!("CertificateFile={}", cert_path.display()));
+        }
+        args.push("-o".into());
+        args.push("IdentitiesOnly=yes".into());
+        if effective_pass.is_some() {
+            // NumberOfPasswordPrompts muss >= 1 sein, damit OpenSSH SSH_ASKPASS zum Entsperren
+            // passwortgeschützter privater Schlüssel aufruft (PasswordAuthentication bleibt deaktiviert).
+            args.push("-o".into());
+            args.push("NumberOfPasswordPrompts=1".into());
+        } else {
+            args.push("-o".into());
+            args.push("BatchMode=yes".into());
+        }
+        args.extend([
             "-o".into(),
-            "StrictHostKeyChecking=no".into(),
+            "PasswordAuthentication=no".into(),
             "-o".into(),
-            "UserKnownHostsFile=/dev/null".into(),
+            "KbdInteractiveAuthentication=no".into(),
         ]);
-    } else {
-        base_args.extend([
+        if ignore_host_key {
+            args.extend([
+                "-o".into(),
+                "StrictHostKeyChecking=no".into(),
+                "-o".into(),
+                "UserKnownHostsFile=/dev/null".into(),
+            ]);
+        } else {
+            args.extend([
+                "-o".into(),
+                "StrictHostKeyChecking=accept-new".into(),
+                "-o".into(),
+                format!("UserKnownHostsFile={}", known_hosts_path.display()),
+                "-o".into(),
+                "HashKnownHosts=no".into(),
+            ]);
+        }
+        args.extend([
             "-o".into(),
-            "StrictHostKeyChecking=accept-new".into(),
-            "-o".into(),
-            format!("UserKnownHostsFile={}", known_hosts_path.display()),
-            "-o".into(),
-            "HashKnownHosts=no".into(),
+            "ConnectTimeout=10".into(),
+            "-p".into(),
+            port.to_string(),
+            format!("{ssh_user}@{ip}"),
+            "--".into(),
         ]);
-    }
-    base_args.extend([
-        "-o".into(),
-        "ConnectTimeout=10".into(),
-        "-p".into(),
-        port.to_string(),
-        format!("{ssh_user}@{ip}"),
-        "--".into(),
-    ]);
+        args
+    };
 
     let tmp_home = tmp_dir.path().to_path_buf();
     let use_askpass = effective_pass.is_some();
@@ -1223,7 +1398,9 @@ pub async fn run_ssh_command(
                                 .commands_run
                                 .iter()
                                 .enumerate()
-                                .map(|(i, c)| format!("  {}. ssh ... {ssh_user}@{ip} -- {c}", i + 1))
+                                .map(|(i, c)| {
+                                    format!("  {}. ssh ...{jump_display} {ssh_user}@{ip} -- {c}", i + 1)
+                                })
                                 .collect();
                             format!(
                                 "[JSON-Workflow · {} Schritte · {} SSH-Befehle]\n{}",
@@ -1282,6 +1459,9 @@ pub async fn run_ssh_command(
 
     // Privatschlüssel und ggf. Passwortdatei vor dem Entfernen des TempDir mit Nullen überschreiben
     let _ = fs::write(&key_path, vec![0u8; private_key_plain.len()]);
+    if let Some(cfg) = ssh_config_path {
+        let _ = fs::remove_file(cfg);
+    }
     if let Some(pass) = effective_pass {
         if pass_path.exists() {
             let _ = fs::write(&pass_path, vec![0u8; pass.len().max(16)]);
