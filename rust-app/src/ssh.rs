@@ -439,6 +439,53 @@ pub fn clear_global_host_keys(
     Ok((removed_count, 0, affected_files))
 }
 
+pub fn export_all_known_hosts(data_dir: &Path, user_ids: &[String]) -> Vec<(String, String)> {
+    let Ok(dir) = ensure_known_hosts_dir(data_dir) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for user_id in user_ids {
+        let Ok(clean_id) = sanitize_user_id_for_filename(user_id) else {
+            continue;
+        };
+        let file_path = dir.join(format!("{clean_id}.known_hosts"));
+        if file_path.parent() != Some(dir.as_path()) || !file_path.is_file() {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&file_path) {
+            if !content.trim().is_empty() {
+                out.push((user_id.clone(), content));
+            }
+        }
+    }
+    out
+}
+
+pub fn restore_known_hosts(
+    data_dir: &Path,
+    entries: &[(String, String)],
+    allowed_user_ids: &std::collections::HashSet<String>,
+) -> Result<(), String> {
+    let dir = ensure_known_hosts_dir(data_dir)?;
+    for (user_id, content) in entries {
+        if !allowed_user_ids.contains(user_id) || content.trim().is_empty() {
+            continue;
+        }
+        let Ok(clean_id) = sanitize_user_id_for_filename(user_id) else {
+            continue;
+        };
+        let file_path = dir.join(format!("{clean_id}.known_hosts"));
+        if file_path.parent() != Some(dir.as_path()) {
+            continue;
+        }
+        let normalized = format!("{}\n", content.trim_end());
+        fs::write(&file_path, normalized)
+            .map_err(|e| format!("known_hosts konnte nicht wiederhergestellt werden: {e}"))?;
+        let _ = fs::set_permissions(&file_path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
 fn detect_private_key_format(private_key: &str) -> String {
     if private_key.contains("BEGIN OPENSSH PRIVATE KEY") {
         "openssh-v1".into()

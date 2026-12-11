@@ -50,6 +50,28 @@ docker run -d \
 
 > **Tip:** `PUID` and `PGID` automatically map the container user/group and ownership of the mounted host storage directory (no named Docker volume required). `TZ` sets the container timezone, and both the HTTP healthcheck and native ICMP ping are built directly into the image.
 
+### Running with `network_mode: host` and a Custom Port
+
+To run the container in host networking mode on a custom port (e.g. `8080`), omit `ports:` and set `SSH_CONSOLE_PORT`:
+
+```yaml
+services:
+  ssh-console:
+    image: ghcr.io/<owner>/<repo>:latest
+    container_name: ssh-console
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: "Europe/Berlin"
+      SSH_CONSOLE_PORT: "8080" # or SSH_CONSOLE_BIND: "0.0.0.0:8080"
+    volumes:
+      - /path/to/storage:/var/lib/ssh-console
+```
+
+The built-in container healthcheck automatically honors `SSH_CONSOLE_PORT` and `SSH_CONSOLE_BIND`.
+
 ---
 
 ## Option 2: Debian, Ubuntu & Derivatives `.deb` Package
@@ -186,15 +208,29 @@ After setting up HTTPS, enter your public URL (e.g. `https://ssh.example.net`) i
 
 ## Backup & Restore
 
+### Recommended: Password-Encrypted Configuration Export via Web UI (`.sshbackup`)
+
+Administrators can export the entire configuration directly from the browser as a portable encrypted archive and restore it on any fresh installation — **without** needing to copy the original `vault.key`:
+
+1. **Create an Export (`Admin → Database & Backup`)**:
+   - Enter a strong export password (minimum 8 characters, at least 3 of 4 character classes) and choose whether to include execution audit logs.
+   - SSH Console packages all settings, user groups, users (incl. 2FA/Passkeys/API keys), servers incl. jump host chains & categories, SSH commands & JSON workflows, SSH certificates, managed CAs, and `known_hosts`, encrypted with **PBKDF2-HMAC-SHA256 (600,000 iterations) + AES-256-GCM**. Active sessions are excluded for security.
+2. **Restore During Initial Setup**:
+   - On a fresh, uninitialized instance, switch to the **Import Backup** tab on the initial setup page.
+   - Upload the `.sshbackup` file, enter the export password, and click restore.
+   - All secrets (SSH private keys, CA private keys, stored passphrases, TOTP and SSO secrets) are automatically re-encrypted under the new instance's master key. Setup locks permanently immediately afterwards and you can log in with your restored accounts.
+
+### File-Level Backup (Host / Volume)
+
 All persistent state lives in `/var/lib/ssh-console` (or your mounted host storage directory):
 
 | File | Importance | Description |
 | --- | --- | --- |
-| `ssh-console.sqlite` (+ `-wal`/`-shm`) | **Critical** | Users, user groups, CA assignments, servers, categories, commands & workflows, encrypted SSH certificates & managed CAs, auto-renewal configs, background jobs, audit logs, settings |
-| `vault.key` (`0600`) | **Critical** | 256-bit AES-256-GCM master key. **Without this file, encrypted SSH private keys, managed CA keys, and stored passphrases cannot be decrypted!** |
+| `ssh-console.sqlite` (+ `-wal`/`-shm`) | **Critical** | Users, user groups, CA assignments, servers (incl. jump hosts), categories, commands & workflows, encrypted SSH certificates & managed CAs, auto-renewal configs, background jobs, audit logs, settings |
+| `vault.key` (`0600`) | **Critical** | 256-bit AES-256-GCM master key. **Without this file (or a `.sshbackup` archive), encrypted SSH private keys, managed CA keys, and stored passphrases cannot be decrypted!** |
 | `known_hosts/` | Recommended | Per-user SSH host key trust databases |
 
-### Consistent Online Backup (Debian/Ubuntu Host)
+#### Consistent Online Backup (Debian/Ubuntu Host)
 
 ```bash
 sudo mkdir -p /var/backups/ssh-console
@@ -204,7 +240,7 @@ sudo cp -p /var/lib/ssh-console/vault.key /var/backups/ssh-console/vault.key
 sudo chmod 0600 /var/backups/ssh-console/vault.key
 ```
 
-### Restore
+#### File-Level Restore
 
 ```bash
 sudo systemctl stop ssh-console

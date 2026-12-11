@@ -240,3 +240,58 @@ export function clearGlobalHostKeys(filter?: {
   }
   return { removedCount, totalEntries: 0, affectedFiles };
 }
+
+export function exportAllKnownHosts(userIds: string[]): Array<{ userId: string; content: string }> {
+  ensureKnownHostsDir();
+  const baseDir = path.resolve(KNOWN_HOSTS_DIR);
+  const entries: Array<{ userId: string; content: string }> = [];
+  const seen = new Set<string>();
+  for (const userId of userIds) {
+    if (!userId || seen.has(userId)) continue;
+    seen.add(userId);
+    let safeId: string;
+    try {
+      safeId = sanitizeUserId(userId);
+    } catch {
+      continue;
+    }
+    const targetPath = path.resolve(baseDir, `${safeId}.known_hosts`);
+    if (!targetPath.startsWith(baseDir + path.sep)) continue;
+    if (!fs.existsSync(targetPath)) continue;
+    try {
+      const content = fs.readFileSync(targetPath, 'utf8');
+      if (content.trim()) {
+        entries.push({ userId, content });
+      }
+    } catch {
+      // ignore unreadable file
+    }
+  }
+  return entries;
+}
+
+export function restoreKnownHosts(
+  entries: Array<{ userId: string; content: string }>,
+  allowedUserIds: Set<string>
+): void {
+  ensureKnownHostsDir();
+  const baseDir = path.resolve(KNOWN_HOSTS_DIR);
+  for (const entry of entries) {
+    if (!entry || typeof entry.userId !== 'string' || typeof entry.content !== 'string') continue;
+    if (!allowedUserIds.has(entry.userId)) continue;
+    let safeId: string;
+    try {
+      safeId = sanitizeUserId(entry.userId);
+    } catch {
+      continue;
+    }
+    const targetPath = path.resolve(baseDir, `${safeId}.known_hosts`);
+    if (!targetPath.startsWith(baseDir + path.sep)) continue;
+    try {
+      fs.writeFileSync(targetPath, entry.content.slice(0, 2 * 1024 * 1024), { mode: 0o600 });
+    } catch {
+      // ignore write error
+    }
+  }
+}
+

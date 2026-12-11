@@ -20,11 +20,13 @@ import {
   Check,
   SlidersHorizontal,
   Route,
+  Upload,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { ShareDialog, formatShareSummary } from './ShareDialog';
 import { BulkServersDialog, type BulkServersPayload } from './BulkSettingsDialogs';
+import { ServerCsvImportDialog } from './ServerCsvImportDialog';
 import { SearchableSelect } from './SearchableSelect';
 import {
   JumpHostChainEditor,
@@ -33,7 +35,16 @@ import {
   formatJumpChainFull,
   hasJumpHosts,
 } from './JumpHostChainEditor';
-import type { AppSettings, BmcCheckResult, JumpHost, ServerCategory, ShareableUser, User, UserServer } from '../types';
+import type {
+  AppSettings,
+  BmcCheckResult,
+  JumpHost,
+  ServerCategory,
+  ServerCsvImportResponse,
+  ShareableUser,
+  User,
+  UserServer,
+} from '../types';
 
 interface ServersViewProps {
   user: User;
@@ -69,7 +80,6 @@ export function ServersView({
   const [label, setLabel] = useState('');
   const [ipAddress, setIpAddress] = useState('');
   const [bmcIpAddress, setBmcIpAddress] = useState('');
-  const [bmcIpAddress2, setBmcIpAddress2] = useState('');
   const [port, setPort] = useState('22');
   const [sshUser, setSshUser] = useState(user.defaultSshUser || 'root');
   const [notes, setNotes] = useState('');
@@ -99,6 +109,7 @@ export function ServersView({
   const [selectedServerIds, setSelectedServerIds] = useState<string[]>([]);
   const [bulkDialogFocus, setBulkDialogFocus] = useState<'all' | 'categories' | 'sharing' | null>(null);
   const [bulkQuickBusy, setBulkQuickBusy] = useState(false);
+  const [showImportDialog, setShowImportDialog] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const jumpEditorRef = useRef<JumpHostChainEditorHandle | null>(null);
@@ -174,7 +185,6 @@ export function ServersView({
         s.label.toLowerCase().includes(q) ||
         s.ipAddress.toLowerCase().includes(q) ||
         (s.bmcIpAddress || '').toLowerCase().includes(q) ||
-        (s.bmcIpAddress2 || '').toLowerCase().includes(q) ||
         s.sshUser.toLowerCase().includes(q) ||
         s.notes.toLowerCase().includes(q) ||
         cats.some((c) => c.toLowerCase().includes(q)) ||
@@ -341,7 +351,6 @@ export function ServersView({
     setLabel('');
     setIpAddress('');
     setBmcIpAddress('');
-    setBmcIpAddress2('');
     setPort('22');
     setSshUser(user.defaultSshUser || 'root');
     setNotes('');
@@ -362,7 +371,6 @@ export function ServersView({
     setLabel(srv.label);
     setIpAddress(srv.ipAddress);
     setBmcIpAddress(srv.bmcIpAddress || '');
-    setBmcIpAddress2(srv.bmcIpAddress2 || '');
     setPort(String(srv.port));
     setSshUser(srv.sshUser);
     setNotes(srv.notes || '');
@@ -381,6 +389,33 @@ export function ServersView({
     if (next.length > 0) {
       setPingEnabled(false);
     }
+  }
+
+  async function handleCsvImported(result: ServerCsvImportResponse) {
+    await Promise.all([onRefresh(), loadCategories()]);
+    const parts: string[] = [
+      tr(
+        `${result.importedCount} Server importiert`,
+        `${result.importedCount} server${result.importedCount === 1 ? '' : 's'} imported`
+      ),
+    ];
+    if (result.skippedDuplicatesCount > 0) {
+      parts.push(
+        tr(
+          `${result.skippedDuplicatesCount} Duplikat${result.skippedDuplicatesCount === 1 ? '' : 'e'} übersprungen`,
+          `${result.skippedDuplicatesCount} duplicate${result.skippedDuplicatesCount === 1 ? '' : 's'} skipped`
+        )
+      );
+    }
+    if (result.errorCount > 0) {
+      parts.push(
+        tr(
+          `${result.errorCount} fehlerhafte Zeile${result.errorCount === 1 ? '' : 'n'} ignoriert`,
+          `${result.errorCount} invalid line${result.errorCount === 1 ? '' : 's'} ignored`
+        )
+      );
+    }
+    setNotice(`${parts.join(' · ')}.`);
   }
 
   async function handleSubmit(e: React.FormEvent) {
@@ -409,7 +444,6 @@ export function ServersView({
           label: savedDisplayName,
           ipAddress: ipAddress.trim(),
           bmcIpAddress: bmcIpAddress.trim(),
-          bmcIpAddress2: bmcIpAddress2.trim(),
           port: Number(port) || 22,
           sshUser: sshUser.trim() || 'root',
           notes: notes.trim(),
@@ -422,7 +456,6 @@ export function ServersView({
         setBmcResults((prev) => {
           const next = { ...prev };
           delete next[`${editingId}:1`];
-          delete next[`${editingId}:2`];
           return next;
         });
       } else {
@@ -430,7 +463,6 @@ export function ServersView({
           label: savedDisplayName,
           ipAddress: ipAddress.trim(),
           bmcIpAddress: bmcIpAddress.trim(),
-          bmcIpAddress2: bmcIpAddress2.trim(),
           port: Number(port) || 22,
           sshUser: sshUser.trim() || 'root',
           notes: notes.trim(),
@@ -631,26 +663,38 @@ export function ServersView({
 
   return (
     <div className="space-y-8">
-      <div>
-        <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-          {tr('Meine Server (Ziel-IPs & BMC)', 'My Servers (Target IPs & BMC)')}
-        </h1>
-        <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
-          {canShare
-            ? tr(
-                'Hinterlegen Sie Ziel-IPs und bis zu zwei optionale BMC-Adressen (HTTPS Port 443). Einträge sind standardmäßig privat und können mit anderen Benutzern geteilt werden.',
-                'Store target server IPs and up to two optional BMC addresses (HTTPS port 443). Entries are private by default and can be shared with other users.'
-              )
-            : canManageServers
-            ? tr(
-                'Hinterlegen Sie die IP-Adressen Ihrer Zielserver sowie optional bis zu zwei BMC-IPs. Eigene Einträge sind nur für Sie sichtbar; geteilte Server stehen zusätzlich bereit.',
-                'Store your target server IP addresses and up to two optional BMC IPs. Your own entries are visible only to you; shared servers are also available.'
-              )
-            : tr(
-                'Übersicht der für Sie verfügbaren Zielserver. Das Anlegen und Bearbeiten eigener Server-IPs ist für Ihre Benutzergruppe deaktiviert.',
-                'Overview of target servers available to you. Creating and editing own server IPs is disabled for your user group.'
-              )}
-        </p>
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+            {tr('Meine Server (Ziel-IPs & BMC)', 'My Servers (Target IPs & BMC)')}
+          </h1>
+          <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+            {canShare
+              ? tr(
+                  'Hinterlegen Sie Ziel-IPs und eine optionale BMC-Adresse (HTTPS Port 443). Einträge sind standardmäßig privat und können mit anderen Benutzern geteilt werden.',
+                  'Store target server IPs and an optional BMC address (HTTPS port 443). Entries are private by default and can be shared with other users.'
+                )
+              : canManageServers
+              ? tr(
+                  'Hinterlegen Sie die IP-Adressen Ihrer Zielserver sowie optional eine BMC-IP. Eigene Einträge sind nur für Sie sichtbar; geteilte Server stehen zusätzlich bereit.',
+                  'Store your target server IP addresses and an optional BMC IP. Your own entries are visible only to you; shared servers are also available.'
+                )
+              : tr(
+                  'Übersicht der für Sie verfügbaren Zielserver. Das Anlegen und Bearbeiten eigener Server-IPs ist für Ihre Benutzergruppe deaktiviert.',
+                  'Overview of target servers available to you. Creating and editing own server IPs is disabled for your user group.'
+                )}
+          </p>
+        </div>
+        {canManageServers && (
+          <button
+            type="button"
+            onClick={() => setShowImportDialog(true)}
+            className="inline-flex items-center justify-center gap-1.5 px-3.5 py-2 text-xs font-medium text-slate-800 dark:text-slate-200 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-md transition-colors cursor-pointer whitespace-nowrap shrink-0 self-start"
+          >
+            <Upload className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400" />
+            {tr('IPs importieren (.csv / .txt)', 'Import IPs (.csv / .txt)')}
+          </button>
+        )}
       </div>
 
       {error && (
@@ -867,7 +911,7 @@ export function ServersView({
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-4">
-          <div className="lg:col-span-3">
+          <div className="lg:col-span-4">
             <label htmlFor="srv-ip" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               {tr('Server-IP (IPv4 / IPv6)', 'Server IP (IPv4 / IPv6)')}
             </label>
@@ -882,9 +926,9 @@ export function ServersView({
             />
           </div>
 
-          <div className="lg:col-span-3">
+          <div className="lg:col-span-4">
             <label htmlFor="srv-bmc-ip" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              {tr('BMC-IP 1 (optional · HTTPS :443)', 'BMC IP 1 (optional · HTTPS :443)')}
+              {tr('BMC-IP (optional · HTTPS :443)', 'BMC IP (optional · HTTPS :443)')}
             </label>
             <input
               id="srv-bmc-ip"
@@ -896,21 +940,7 @@ export function ServersView({
             />
           </div>
 
-          <div className="lg:col-span-3">
-            <label htmlFor="srv-bmc-ip2" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
-              {tr('BMC-IP 2 (optional · HTTPS :443)', 'BMC IP 2 (optional · HTTPS :443)')}
-            </label>
-            <input
-              id="srv-bmc-ip2"
-              type="text"
-              value={bmcIpAddress2}
-              onChange={(e) => setBmcIpAddress2(e.target.value)}
-              placeholder="192.168.10.125"
-              className="w-full px-3 py-2 text-sm font-mono tabular-nums border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
-            />
-          </div>
-
-          <div className="lg:col-span-3">
+          <div className="sm:col-span-2 lg:col-span-4">
             <label htmlFor="srv-label" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               {tr('Bezeichnung', 'Label')}
             </label>
@@ -1363,9 +1393,8 @@ export function ServersView({
                         `Geteilt von ${srv.ownerUsername || 'admin'}`,
                         `Shared by ${srv.ownerUsername || 'admin'}`
                       );
-                  const bmcEntries: Array<{ slot: 1 | 2; ip: string }> = [];
+                  const bmcEntries: Array<{ slot: 1; ip: string }> = [];
                   if (srv.bmcIpAddress) bmcEntries.push({ slot: 1, ip: srv.bmcIpAddress });
-                  if (srv.bmcIpAddress2) bmcEntries.push({ slot: 2, ip: srv.bmcIpAddress2 });
 
                   return (
                     <tr
@@ -1455,9 +1484,6 @@ export function ServersView({
                               return (
                                 <div key={slot} className="space-y-1">
                                   <div className="flex items-center gap-2.5">
-                                    <span className="text-[11px] font-mono text-slate-400">
-                                      BMC {slot}
-                                    </span>
                                     <a
                                       href={formatBmcUrl(ip)}
                                       target="_blank"
@@ -1476,8 +1502,8 @@ export function ServersView({
                                       onClick={() => handleCheckBmc(srv.id, slot)}
                                       disabled={isCheckingBmc}
                                       title={tr(
-                                        `BMC ${slot} über https:// Port 443 prüfen`,
-                                        `Check BMC ${slot} over https:// port 443`
+                                        'BMC über https:// Port 443 prüfen',
+                                        'Check BMC over https:// port 443'
                                       )}
                                       className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 rounded transition-colors cursor-pointer"
                                     >
@@ -1773,6 +1799,16 @@ export function ServersView({
           }
           onClose={() => setBulkDialogFocus(null)}
           onSave={applyBulkServers}
+        />
+      )}
+
+      {showImportDialog && canManageServers && (
+        <ServerCsvImportDialog
+          defaultSshUser={user.defaultSshUser || 'root'}
+          canShare={canShare}
+          selectableCategories={selectableCategories}
+          onClose={() => setShowImportDialog(false)}
+          onImported={handleCsvImported}
         />
       )}
     </div>

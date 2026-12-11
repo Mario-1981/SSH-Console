@@ -72,12 +72,37 @@ Three independent switches control **periodic auto-ping only**:
 
 ---
 
-## Dual BMC Monitoring (`BMC 1` & `BMC 2`)
+## BMC Monitoring
 
-- Each server supports up to **two out-of-band management IPs** (`BMC 1` and optional `BMC 2` for redundant IPMI/iDRAC/iLO interfaces).
-- Click the IP link to open `https://<bmc-ip>` in a new tab.
+- Each server supports an optional **out-of-band management IP** (IPMI, iDRAC, iLO, Redfish).
+- Click the BMC IP link to open `https://<bmc-ip>` in a new tab.
 - Click the shield/check button to run a server-side **HTTPS Port 443** reachability check (accepts self-signed BMC TLS certificates and reports HTTP status + latency).
-- When two BMC IPs are configured, a compact dropdown lets you switch between `BMC 1` and `BMC 2` right in the row.
+
+---
+
+## SSH Jump Hosts (Single & Multi-Hop Chains)
+
+For servers located in isolated management or DMZ networks, you can configure one or **multiple chained jump hosts** (OpenSSH `ProxyJump`) under **My Servers (IPs)**:
+
+- **Ordering & Selection**: Each hop can be picked from your saved servers or entered manually (`IP`, `Port`, `SSH User`) and reordered cleanly (`Hop 1 → Hop 2 → Target Server`).
+- **Automatic Routing**: Single commands, command chains, JSON workflows, batch runs, background jobs, and the interactive multi-tab SSH Shell automatically connect through the configured jump host chain.
+- **No Pinging for Jump Host Targets**: Because hosts behind jump hosts are typically not directly reachable via ICMP/TCP from SSH Console, they are **never pinged** (neither by auto-ping nor by manual ping). The auto-ping toggle is permanently disabled/locked on servers with a jump host, and the Dashboard displays **Via Jump Host**.
+
+---
+
+## CSV/TXT Bulk Server Import
+
+Under **My Servers (IPs)**, click **Import IPs (.csv / .txt)** to upload a `.csv`/`.txt` file or paste rows directly — **each line represents one server entry**:
+
+```csv
+IP,BMC-IP,Bezeichnung,Port,User,Notiz(optional)
+10.0.10.11,10.0.20.11,Web-Node-01,22,root,Rack A / U12
+10.0.10.12,,App-Node-02,2222,admin,"Production, Cluster 2"
+10.0.10.13,,,22,debian,
+```
+
+- **Optional Columns**: `BMC-IP` and `Notiz` can be left empty; omitted `Port` defaults to `22`, omitted `User` defaults to your account's default SSH user, and omitted `Bezeichnung` defaults to the IP address.
+- **Built-In Helpers**: Automatic header-row detection, `#` comment support, RFC-4180 quoted fields, semicolon fallback for German Excel exports, live preview table with per-line error reporting, optional category/sharing assignment, duplicate skipping (`IP + Port`), and a downloadable sample `.csv`.
 
 ---
 

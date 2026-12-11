@@ -508,6 +508,34 @@ export interface DatabaseMigrationResponse {
   status: DatabaseStatus;
 }
 
+export interface BackupRestoreSummary {
+  instanceName: string;
+  sourceEngine: string;
+  exportedAt: string;
+  usersCount: number;
+  groupsCount: number;
+  serversCount: number;
+  commandsCount: number;
+  certificatesCount: number;
+  casCount: number;
+  logsCount: number;
+}
+
+export interface ServerCsvImportError {
+  lineNumber: number;
+  rawLine: string;
+  reason: string;
+}
+
+export interface ServerCsvImportResponse {
+  importedCount: number;
+  skippedDuplicatesCount: number;
+  skippedHeader: boolean;
+  errorCount: number;
+  errors: ServerCsvImportError[];
+  servers: UserServer[];
+}
+
 export type ActiveTab =
   | 'dashboard'
   | 'shell'

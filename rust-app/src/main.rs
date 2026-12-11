@@ -1,5 +1,6 @@
 mod auth;
 mod auth_extra;
+mod backup;
 mod crypto;
 mod db;
 mod jobs;
@@ -12,8 +13,8 @@ mod workflow;
 
 use axum::{
     extract::{
-        FromRequest, Multipart, Path as AxumPath, Query, Request as AxumRequest, State,
-        WebSocketUpgrade,
+        DefaultBodyLimit, FromRequest, Multipart, Path as AxumPath, Query, Request as AxumRequest,
+        State, WebSocketUpgrade,
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
@@ -446,6 +447,35 @@ async fn api_setup(
             "sessionToken": token
         })),
     ))
+}
+
+async fn api_setup_restore(
+    State(state): State<SharedState>,
+    Json(req): Json<backup::RestoreSetupBackupRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    if state.db.is_initialized().unwrap_or(true) {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "Ersteinrichtung bereits abgeschlossen. Eine Wiederherstellung über das Setup ist deaktiviert.",
+        ));
+    }
+    let st = Arc::clone(&state);
+    let backup_raw = req.backup;
+    let password = req.password;
+    let summary = tokio::task::spawn_blocking(move || {
+        let (_envelope, payload) = backup::decrypt_config_backup(&backup_raw, &password)?;
+        st.db.restore_portable_backup(&st.vault, &payload)
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Task-Fehler: {e}")))?
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    state.ping_notify.notify_one();
+
+    Ok(Json(json!({
+        "restored": summary,
+        "settings": serialize_public_settings(&state)
+    })))
 }
 
 async fn api_login(
@@ -2475,6 +2505,148 @@ async fn api_create_server(
     }
 
     Ok(Json(json!({ "server": server })))
+}
+
+async fn api_import_servers(
+    State(state): State<SharedState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(req): Json<backup::ImportServersRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (user, _) = current_compliant_user(&state, &jar, &headers)?;
+    require_perm(
+        &user,
+        user.permissions.manage_own_servers,
+        "Ihre Benutzergruppe darf keine eigenen Server (IPs) oder Kategorien verwalten.",
+    )?;
+    if req.content.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Bitte fügen Sie eine CSV-/TXT-Datei oder mindestens eine Zeile ein.",
+        ));
+    }
+    if req.content.len() > 2 * 1024 * 1024 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Die Importdatei darf maximal 2 MB groß sein.",
+        ));
+    }
+
+    let default_user_raw = req
+        .default_ssh_user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&user.default_ssh_user);
+    let default_ssh_user = ssh::validate_ssh_user(default_user_raw)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let parsed = backup::parse_server_import_text(&req.content, &default_ssh_user);
+    if parsed.entries.len() > 2000 {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Maximal 2000 Einträge pro Import erlaubt.",
+        ));
+    }
+    if parsed.entries.is_empty() && !parsed.errors.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "error": format!(
+                    "Keine gültigen Einträge gefunden ({} fehlerhafte Zeile(n)).",
+                    parsed.errors.len()
+                ),
+                "errors": parsed.errors,
+            })),
+        ));
+    }
+
+    let policy = state.db.get_auth_policy();
+    if req.ignore_host_key == Some(true) && !policy.allow_insecure_host_key {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "Das Deaktivieren der Host-Key-Prüfung (StrictHostKeyChecking=no) ist global vom Administrator verboten.",
+        ));
+    }
+    let ignore_host_key = policy.allow_insecure_host_key && req.ignore_host_key.unwrap_or(false);
+    let ping_enabled = req.ping_enabled.unwrap_or(true);
+    let categories = req.categories.unwrap_or_default();
+    let can_share = user.role == "admin" || user.permissions.share_resources;
+    let shared_all = can_share && req.shared_with_all.unwrap_or(false);
+    let shared_ids = if can_share {
+        req.shared_with_user_ids.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut existing_keys: HashSet<String> = if req.skip_duplicates {
+        state
+            .db
+            .list_all_servers()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.user_id == user.id)
+            .map(|s| format!("{}:{}", s.ip_address.to_lowercase(), s.port))
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    let mut created: Vec<UserServer> = Vec::new();
+    let mut skipped_duplicates: usize = 0;
+
+    for entry in parsed.entries {
+        let dedup_key = format!("{}:{}", entry.ip_address.to_lowercase(), entry.port);
+        if req.skip_duplicates && existing_keys.contains(&dedup_key) {
+            skipped_duplicates += 1;
+            continue;
+        }
+        let srv = state
+            .db
+            .create_server(
+                &user.id,
+                &user.username,
+                &entry.label,
+                &entry.ip_address,
+                &entry.bmc_ip_address,
+                "",
+                entry.port,
+                &entry.ssh_user,
+                &entry.notes,
+                ping_enabled,
+                ignore_host_key,
+                &categories,
+                &[],
+                shared_all,
+                &shared_ids,
+            )
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        existing_keys.insert(dedup_key);
+        created.push(srv);
+    }
+
+    if !created.is_empty() && ping_enabled && state.db.get_ping_allowed() && user.ping_enabled {
+        state.ping_notify.notify_one();
+        for srv in created.iter().take(25).cloned() {
+            let bg_state = Arc::clone(&state);
+            tokio::spawn(async move {
+                let prev_ok = known_last_online_at(&bg_state, &srv).await;
+                let st = ping::check_server_reachability(&srv, prev_ok).await;
+                if bg_state.db.get_ping_allowed() && srv.ping_enabled && srv.jump_hosts.is_empty() {
+                    record_ping_result(&bg_state, &srv, st).await;
+                }
+            });
+        }
+    }
+
+    Ok(Json(json!({
+        "importedCount": created.len(),
+        "skippedDuplicatesCount": skipped_duplicates,
+        "skippedHeader": parsed.skipped_header,
+        "errorCount": parsed.errors.len(),
+        "errors": parsed.errors,
+        "servers": created
+    })))
 }
 
 async fn api_update_server(
@@ -6916,6 +7088,76 @@ async fn api_admin_migrate_database(
     }
 }
 
+async fn api_admin_export_config(
+    State(state): State<SharedState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(req): Json<backup::ExportConfigRequest>,
+) -> Result<Response, ApiError> {
+    let (user, _) = current_compliant_user(&state, &jar, &headers)?;
+    if user.role != "admin" {
+        return Err(err_resp(
+            StatusCode::FORBIDDEN,
+            "Administratorrechte erforderlich.",
+        ));
+    }
+    auth::validate_password_complexity(&req.password)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let st = Arc::clone(&state);
+    let password = req.password;
+    let include_logs = req.include_logs;
+    let (filename, body_bytes) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<u8>), String> {
+        let (exported_at, payload) = st.db.export_portable_backup(&st.vault, include_logs)?;
+        let envelope = backup::encrypt_config_backup(&payload, &exported_at, &password)?;
+        let json_bytes = serde_json::to_vec_pretty(&envelope)
+            .map_err(|e| format!("Backup-Archiv konnte nicht serialisiert werden: {e}"))?;
+        let raw_name = st.db.get_instance_name();
+        let safe_inst: String = raw_name
+            .to_ascii_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect::<String>()
+            .trim_matches('-')
+            .chars()
+            .take(40)
+            .collect();
+        let inst_slug = if safe_inst.is_empty() {
+            "ssh-console".to_string()
+        } else {
+            safe_inst
+        };
+        let stamp = Utc::now().format("%Y-%m-%d_%H-%M-%S").to_string();
+        let filename = format!("{inst_slug}-backup-{stamp}.sshbackup");
+        Ok((filename, json_bytes))
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Task-Fehler: {e}")))?
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&filename) {
+        resp_headers.insert(
+            header::HeaderName::from_static("x-backup-filename"),
+            val,
+        );
+    }
+
+    Ok((StatusCode::OK, resp_headers, body_bytes).into_response())
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -7140,6 +7382,10 @@ async fn main() {
     let app = Router::new()
         .route("/api/status", get(api_status))
         .route("/api/setup", post(api_setup))
+        .route(
+            "/api/setup/restore",
+            post(api_setup_restore).layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
+        )
         .route("/api/auth/login", post(api_login))
         .route("/api/auth/login/2fa", post(api_login_2fa))
         .route("/api/auth/passkey/login/options", post(api_passkey_login_options))
@@ -7195,6 +7441,7 @@ async fn main() {
             patch(api_update_command).delete(api_delete_command),
         )
         .route("/api/servers", get(api_list_servers).post(api_create_server))
+        .route("/api/servers/import", post(api_import_servers))
         .route("/api/servers/bulk", patch(api_bulk_update_servers))
         .route("/api/servers/:id", patch(api_update_server).delete(api_delete_server))
         .route("/api/servers/:id/check-bmc", post(api_check_bmc))
@@ -7265,6 +7512,7 @@ async fn main() {
         )
         .route("/api/admin/database/test", post(api_admin_test_database))
         .route("/api/admin/database/migrate", post(api_admin_migrate_database))
+        .route("/api/admin/config/export", post(api_admin_export_config))
         .route("/api/rust-project/files", get(api_rust_project_files))
         .fallback_service(spa_service)
         .layer(middleware::from_fn(security_headers_middleware))

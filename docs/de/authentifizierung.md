@@ -12,7 +12,7 @@ SSH Console ist für interne Infrastruktur- und Betriebsteams konzipiert: Es gib
 
 ## Ersteinrichtung & Benutzerverwaltung
 
-1. **Einmalige Admin-Ersteinrichtung**: Beim ersten Aufruf erscheint der Einrichtungsassistent für Instanznamen und erstes `admin`-Konto. Direkt im Anschluss wird `/api/setup` dauerhaft gesperrt.
+1. **Einmalige Admin-Ersteinrichtung oder Backup-Wiederherstellung**: Beim ersten Aufruf erscheint der Einrichtungsassistent mit zwei Optionen: **Neu einrichten** (Instanzname und erstes `admin`-Konto anlegen) oder **Backup importieren** (vollständige verschlüsselte `.sshbackup`-Exportdatei einer bestehenden Instanz mit Export-Passwort einspielen). Direkt nach erfolgreichem Abschluss werden sowohl `/api/setup` als auch `/api/setup/restore` dauerhaft gesperrt.
 2. **Benutzerverwaltung**: Administratoren verwalten alle Konten unter **Admin → Benutzer**:
    - Lokale Benutzer anlegen, einer **Benutzergruppe** zuordnen (z. B. `Administratoren`, `Standard-Benutzer` oder eigene Gruppen), Anzeigename, E-Mail und Standard-SSH-Benutzer pflegen.
    - Passwörter zurücksetzen, Konten aktivieren/deaktivieren oder löschen.
@@ -26,7 +26,7 @@ SSH Console ist für interne Infrastruktur- und Betriebsteams konzipiert: Es gib
 
 ## Passwort- & Passphrase-Komplexitätsrichtlinie
 
-Für alle neu vergebenen Passwörter – einschließlich **Ersteinrichtung**, **Benutzeranlage**, **Passwortänderung / -reset**, **Zertifikatspassphrases** (bei Erzeugung, Upload und Aktualisierung) sowie **CA-Passphrases** – gilt serverseitig und in der Oberfläche dieselbe Richtlinie:
+Für alle neu vergebenen Passwörter – einschließlich **Ersteinrichtung**, **Benutzeranlage**, **Passwortänderung / -reset**, **Zertifikatspassphrases** (bei Erzeugung, Upload und Aktualisierung), **CA-Passphrases** sowie **Passwörtern für verschlüsselte Konfigurations-Backups** – gilt serverseitig und in der Oberfläche dieselbe Richtlinie:
 
 - **Pflicht:** Mindestens **8 Zeichen** Gesamtlänge.
 - **Zeichenklassen (mindestens 3 von 4 erforderlich):**

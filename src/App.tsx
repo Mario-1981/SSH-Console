@@ -50,6 +50,7 @@ import type {
   AppSettings,
   BackgroundJob,
   BackgroundJobStatus,
+  BackupRestoreSummary,
   ExecutionLog,
   ShareableUser,
   SshCommand,
@@ -86,6 +87,7 @@ export default function App() {
     maxBackgroundJobs: 5,
   });
   const [user, setUser] = useState<User | null>(null);
+  const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [shellMounted, setShellMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -377,11 +379,25 @@ export default function App() {
     setInitialized(true);
     setSettings(newSettings);
     setUser(admin);
+    setRestoreNotice(null);
     setActiveTab('admin-commands');
     await loadWorkspaceData(admin);
   }
 
+  function handleSetupRestored(summary: BackupRestoreSummary, restoredSettings: AppSettings) {
+    setInitialized(true);
+    setSettings(restoredSettings);
+    setUser(null);
+    setRestoreNotice(
+      tr(
+        `Konfiguration erfolgreich wiederhergestellt (${summary.usersCount} Benutzer, ${summary.serversCount} Server, ${summary.commandsCount} Befehle, ${summary.certificatesCount} Zertifikate, ${summary.casCount} CAs). Bitte melden Sie sich mit einem wiederhergestellten Konto an.`,
+        `Configuration restored successfully (${summary.usersCount} users, ${summary.serversCount} servers, ${summary.commandsCount} commands, ${summary.certificatesCount} certificates, ${summary.casCount} CAs). Please sign in with a restored account.`
+      )
+    );
+  }
+
   async function handleLogin(loggedInUser: User) {
+    setRestoreNotice(null);
     setUser(loggedInUser);
     if (loggedInUser.mustSetupTwoFactor || loggedInUser.mustSetupPasskey) {
       setActiveTab('account');
@@ -434,7 +450,7 @@ export default function App() {
   if (!initialized) {
     return (
       <>
-        <SetupView onComplete={handleSetupComplete} />
+        <SetupView onComplete={handleSetupComplete} onRestored={handleSetupRestored} />
         <OfflineIndicator />
       </>
     );
@@ -443,7 +459,7 @@ export default function App() {
   if (!user) {
     return (
       <>
-        <LoginView settings={settings} onLogin={handleLogin} />
+        <LoginView settings={settings} onLogin={handleLogin} initialNotice={restoreNotice} />
         <OfflineIndicator />
       </>
     );

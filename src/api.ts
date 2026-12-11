@@ -6,6 +6,7 @@ import type {
   AssignedSigningCa,
   BackgroundJob,
   BackgroundJobsResponse,
+  BackupRestoreSummary,
   BmcCheckResult,
   CertificateAuthority,
   CommandKind,
@@ -22,6 +23,7 @@ import type {
   MigrationDirection,
   RustProjectFile,
   ServerCategory,
+  ServerCsvImportResponse,
   ShareableUser,
   SshCommand,
   User,
@@ -143,6 +145,12 @@ export const api = {
     if (res.sessionToken) setStoredToken(res.sessionToken);
     return res;
   },
+
+  restoreSetupBackup: (payload: { backupContent: string; password: string }) =>
+    request<{ restored: BackupRestoreSummary; settings: AppSettings }>('/api/setup/restore', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   login: async (username: string, password: string): Promise<LoginResponse> => {
     const res = await request<LoginResponse>('/api/auth/login', {
@@ -552,6 +560,18 @@ export const api = {
   deleteServer: (id: string) =>
     request<{ ok: boolean }>(`/api/servers/${encodeURIComponent(id)}`, {
       method: 'DELETE',
+    }),
+
+  importServersCsv: (payload: {
+    content: string;
+    skipDuplicates?: boolean;
+    pingEnabled?: boolean;
+    categories?: string[];
+    sharedWithAll?: boolean;
+  }) =>
+    request<ServerCsvImportResponse>('/api/servers/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
     }),
 
   // SSH Host-Keys (known_hosts)
@@ -972,6 +992,42 @@ export const api = {
       throw err;
     }
     return data as unknown as DatabaseMigrationResponse;
+  },
+
+  exportAdminConfigBackup: async (payload: {
+    password: string;
+    includeLogs?: boolean;
+  }): Promise<{ fileName: string; sizeBytes: number }> => {
+    const res = await fetch('/api/admin/config/export', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        setStoredToken(null);
+        unauthorizedHandler?.();
+      }
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error || `Export fehlgeschlagen (${res.status})`);
+    }
+    const headerName = res.headers.get('X-Backup-Filename');
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const fileName = headerName || `ssh-console-backup-${dateStamp}.sshbackup`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return { fileName, sizeBytes: blob.size };
   },
 
   // Rust Project

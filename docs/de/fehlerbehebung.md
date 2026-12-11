@@ -67,7 +67,11 @@ alt_url: /en/troubleshooting.html
 - **Lösung**: Sobald die IP wieder online antwortet (automatisch oder per manuellem Ping), wird sie sofort wieder auf das Standardintervall zurückgesetzt. Zum Anpassen oder Abschalten kann ein Admin in der **Auto-Ping-Steuerung** `Ab [0]× Offline` speichern.
 
 ### Kann ich eine IP manuell prüfen, wenn Auto-Ping abgeschaltet ist?
-- **Ja.** Die globalen, Konto- und IP-Schalter deaktivieren ausschließlich den *regelmäßigen* Auto-Ping. Ein Klick auf **Prüfen** oder **Alle prüfen** führt jederzeit sofort einen Live-Ping aus.
+- **Ja.** Die globalen, Konto- und IP-Schalter deaktivieren ausschließlich den *regelmäßigen* Auto-Ping. Ein Klick auf **Prüfen** oder **Alle prüfen** führt jederzeit sofort einen Live-Ping aus – außer für Server, die über einen **SSH-Jumphost** erreicht werden.
+
+### Warum wird ein Server mit Jumphost nicht angepingt und lässt sich nicht für Auto-Ping aktivieren?
+- **Ursache (beabsichtigt):** Server mit konfigurierter Jumphost-Kette liegen typischerweise in isolierten internen Netzen, die vom SSH-Console-Container aus nicht direkt per ICMP oder TCP erreichbar sind. Ein direkter Ping würde dort permanent `Offline` melden.
+- **Verhalten:** Sobald mindestens ein Jumphost hinterlegt ist, wird sowohl der automatische als auch der manuelle Ping serverseitig deaktiviert und im Webinterface gesperrt (Statusanzeige **Via Jumphost**). Entfernen Sie die Jumphost-Kette wieder, lässt sich Auto-Ping regulär einschalten.
 
 ---
 
@@ -87,7 +91,11 @@ alt_url: /en/troubleshooting.html
 
 ---
 
-## Datenbank & Vault
+## Datenbank, Backup & Vault
 
 ### Was passiert, wenn `vault.key` verloren geht?
-- **Kritisch:** `vault.key` verschlüsselt alle privaten SSH-Schlüssel, verwalteten CA-Privatschlüssel, hinterlegten Schlüssel- und CA-Passphrases, TOTP-Geheimnisse und das SSO-Client-Secret. Ohne `vault.key` können diese Einträge nicht mehr entschlüsselt werden und müssten neu hochgeladen bzw. konfiguriert werden. Sichern Sie `vault.key` daher immer gemeinsam mit `ssh-console.sqlite`.
+- **Kritisch:** `vault.key` verschlüsselt alle privaten SSH-Schlüssel, verwalteten CA-Privatschlüssel, hinterlegten Schlüssel- und CA-Passphrases, TOTP-Geheimnisse und das SSO-Client-Secret in der lokalen SQLite-Datenbank. Ohne `vault.key` können diese Einträge einer rohen Dateikopie nicht mehr entschlüsselt werden und müssten neu hochgeladen bzw. konfiguriert werden. Sichern Sie bei dateibasierten Backups daher immer `vault.key` gemeinsam mit `ssh-console.sqlite` – oder erstellen Sie regelmäßig einen portablen, passwortgeschützten Export unter **Admin → Datenbank & Backup** (`.sshbackup`), der ohne die ursprüngliche `vault.key` auf jeder neuen Instanz wiederhergestellt werden kann.
+
+### Warum funktioniert „Backup importieren“ nur bei der Ersteinrichtung?
+- **Sicherheitsdesign:** Der Endpunkt `/api/setup/restore` ersetzt die gesamte Konfiguration inklusive Benutzerkonten, SSH-Schlüsseln, CAs und SSO-Einstellungen und ist daher aus Sicherheitsgründen **ausschließlich auf einer uninitialisierten Instanz** verfügbar. Sobald ein Admin-Konto eingerichtet oder ein Backup eingespielt wurde, wird der Import dauerhaft gesperrt (`403`).
+- **Wiederherstellung auf einer bestehenden Instanz:** Stoppen Sie die Instanz, verschieben/leeren Sie `ssh-console.sqlite` im Speicherverzeichnis, starten Sie neu und laden Sie die `.sshbackup`-Datei mit dem beim Export gewählten Passwort im Ersteinrichtungs-Assistenten unter **Backup importieren**. Bei falschem Passwort oder manipulierter Datei schlägt die AES-256-GCM-Authentifizierung fehl und die Datenbank bleibt unverändert.

@@ -2,7 +2,7 @@
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-A self-hosted web console for managing Linux servers with **OpenSSH certificates** and **SSH keypairs**, featuring a built-in **SSH Certificate Authority (CA) manager**, **single & batch CA signing**, **policy-enforced user self-signing**, **automatic re-certification until revocation or rights removal**, **granular user groups**, a scalable **staggered Ping & Dual-BMC Dashboard**, a **multi-tab interactive browser SSH Shell**, **single commands, command chains & JSON workflows**, **background jobs**, **OIDC SSO / 2FA / Passkeys**, **Alpine Linux Docker & Debian/Ubuntu `.deb`** packaging, and an automated **`curl` certificate upload & rotation API**.
+A self-hosted web console for managing Linux servers with **OpenSSH certificates** and **SSH keypairs**, featuring a built-in **SSH Certificate Authority (CA) manager**, **single & batch CA signing**, **policy-enforced user self-signing**, **automatic re-certification until revocation or rights removal**, **granular user groups**, a scalable **staggered Ping & BMC Dashboard**, **multi-hop SSH Jump Host chains**, **CSV/TXT bulk server import**, **password-encrypted full configuration backup & initial-setup restore**, a **multi-tab interactive browser SSH Shell**, **single commands, command chains & JSON workflows**, **background jobs**, **OIDC SSO / 2FA / Passkeys**, **Alpine Linux Docker & Debian/Ubuntu `.deb`** packaging, and an automated **`curl` certificate upload & rotation API**.
 
 Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** production backend, alongside a feature-parity Node.js/Express development server.
 
@@ -25,10 +25,15 @@ Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** p
   - **Admin Cross-User Certificate Overview**: Admins can search, filter, and delete certificates across all users without ever accessing or editing other users' private keys.
 - **Custom User Groups & Granular Permissions**:
   - Manage system groups (`Administratoren`, `Standard-Benutzer`) and custom groups with fine-grained toggles for server management, SSH shell / custom IPs, single/chain/workflow commands, certificate upload & generation, signed-cert upload, passphrase rules, CA self-signing, automatic re-certification, API access, resource sharing, and audit logs.
-- **Scalable Auto-Ping Dashboard (10–1,000+ IPs), Adaptive Backoff & Dual BMC**:
+- **Scalable Auto-Ping Dashboard (10–1,000+ IPs), Adaptive Backoff, BMC, Multi-Hop Jump Hosts & CSV/TXT Import**:
   - Configurable auto-ping interval (`10s–3600s`, pauseable) with **evenly staggered per-IP pacing** and **adaptive offline backoff** (default: `5` consecutive misses → `5×` interval, resetting immediately on recovery).
-  - Page-size switcher (`10`, `20`, `50`, `All`), server categories (`ANY`/`ALL` filters), batch command execution, **Background Jobs** queue for long-running batches, plus primary and secondary BMC/IPMI/iDRAC/iLO IPs with `https://` links and TLS port `443` reachability checks.
-- **Multi-Tab Interactive Browser SSH Shell**: Open multiple simultaneous live OpenSSH PTY terminals (`xterm.js` over WebSockets) to saved servers or ad-hoc IPs directly in the browser, including terminal resize synchronization and on-demand key passphrase unlock.
+  - Page-size switcher (`10`, `20`, `50`, `All`), server categories (`ANY`/`ALL` filters), batch command execution, **Background Jobs** queue for long-running batches, plus BMC/IPMI/iDRAC/iLO management IP with `https://` link and TLS port `443` reachability check.
+  - **Single & Multi-Hop SSH Jump Host Chains**: Configure one or chained multiple jump hosts (`ProxyJump`) per server for SSH commands, workflows, and the interactive browser shell. Targets reached via jump host are automatically excluded from auto-ping and manual ping (ping toggle locked).
+  - **CSV/TXT Server Bulk Import (`My Servers`)**: Import servers in bulk from `.csv` / `.txt` files or pasted text using `IP,BMC-IP,Bezeichnung,Port,User,Notiz(optional)` (one entry per line) with live preview, per-line validation, and duplicate skipping.
+- **Password-Encrypted Full Configuration Export & Initial-Setup Restore**:
+  - Under **Admin → Database & Backup**, administrators can export the complete configuration (settings, groups, users, servers & jump hosts, commands/workflows, certificates, CAs, `known_hosts`, and optionally audit logs) as a password-protected `.sshbackup` archive encrypted with **PBKDF2-HMAC-SHA256 (600,000 iterations) + AES-256-GCM**.
+  - On any fresh installation, the **Initial Setup** screen offers an **Import Backup** tab to restore the entire configuration directly — automatically re-encrypting all secrets under the new instance's master key and permanently locking setup immediately afterwards.
+- **Multi-Tab Interactive Browser SSH Shell**: Open multiple simultaneous live OpenSSH PTY terminals (`xterm.js` over WebSockets) to saved servers (including multi-hop jump host targets) or ad-hoc IPs directly in the browser, including terminal resize synchronization and on-demand key passphrase unlock.
 - **SSH Commands, Chains, JSON Workflows & Host-Key Verification**:
   - Define reusable single commands, multi-step chains (`sleep`, `&&` vs `;`), and complex **JSON Workflows** with typed runtime `inputs` (including masked secrets), `if`/`else` branching, `loop` polling, output filters, and table/JSON/template formatting (examples in [`workflows/`](./workflows)).
   - Persistent per-user `known_hosts` tracking (`StrictHostKeyChecking=accept-new`) with automatic filtering of routine first-connect notices while surfacing real `REMOTE HOST IDENTIFICATION HAS CHANGED` alerts and one-click host-key resets.
@@ -82,9 +87,9 @@ docker run -d \
   ghcr.io/<owner>/<repo>:latest
 ```
 
-> **Note:** `PUID` and `PGID` automatically configure the runtime user/group and ownership of the mounted host storage directory (no named Docker volume required). `TZ` configures the container timezone, and both the HTTP healthcheck and native ICMP ping work out of the box.
+> **Note:** `PUID` and `PGID` automatically configure the runtime user/group and ownership of the mounted host storage directory (no named Docker volume required). `TZ` configures the container timezone, and both the HTTP healthcheck and native ICMP ping work out of the box. For **`network_mode: host`** on a custom port, set `SSH_CONSOLE_PORT=8080` (or `SSH_CONSOLE_BIND=0.0.0.0:8080`) and omit the `ports:` mapping.
 
-Open `http://<server-ip>:3000` in your browser to complete the one-time initial administrator setup.
+Open `http://<server-ip>:3000` in your browser to complete the one-time initial administrator setup — or import an existing encrypted `.sshbackup` configuration archive directly.
 
 ---
 
@@ -269,7 +274,7 @@ Environment variables (configured via `docker-compose.yml`, `docker run -e`, or 
 | `RUST_LOG` | `info` | Log verbosity (`debug`, `info`, `warn`, `error`) |
 
 Persistent files in `/var/lib/ssh-console` (or your mounted host storage path):
-- `ssh-console.sqlite` — SQLite (WAL mode; optional MariaDB/MySQL migration supported in **Admin → Database**) storing users, custom user groups & permissions, sessions, hashed API keys, SSH commands/workflows, servers, certificates & auto-renewal configs, managed SSH CAs (encrypted private keys & passphrases), background jobs, SSO/2FA settings, and audit logs.
+- `ssh-console.sqlite` — SQLite (WAL mode; optional MariaDB/MySQL migration supported in **Admin → Database & Backup**) storing users, custom user groups & permissions, sessions, hashed API keys, SSH commands/workflows, servers (incl. jump hosts), certificates & auto-renewal configs, managed SSH CAs (encrypted private keys & passphrases), background jobs, SSO/2FA settings, and audit logs.
 - `vault.key` (`0600`) — 256-bit AES-256-GCM master key used to encrypt stored SSH private keys, managed CA private keys, stored key/CA passphrases, TOTP secrets, and OIDC client secrets.
 - `known_hosts` (`0600`) — Persistent per-user OpenSSH host-key registry for `StrictHostKeyChecking=accept-new`.
 
@@ -284,13 +289,14 @@ Persistent files in `/var/lib/ssh-console` (or your mounted host storage path):
 ## Security Architecture
 
 - **Private Keys, CAs & Passphrases at Rest**: Encrypted with **AES-256-GCM** using a dedicated server-side master key; plaintext private keys and passphrases are never returned to the browser.
+- **Portable Encrypted Backups (`.sshbackup`)**: Admin-only configuration exports are encrypted with **PBKDF2-HMAC-SHA256 (600,000 iterations) + AES-256-GCM** with authenticated associated data, exclude active sessions, and re-encrypt all secrets under the destination instance's master key on initial-setup restore.
 - **Zero-Exposure Cross-User Admin Overview**: Admins can audit, sign, or delete user certificates across accounts without ever viewing or exporting another user's private key.
 - **Server-Side Group & CA Policy Enforcement**: Per-group permissions, CA assignments, Principals (`-n`), signature validities (`-V`), and automatic re-signing lead times are strictly enforced server-side and immediately reconciled when rights change.
-- **Password & Passphrase Complexity**: All newly set account passwords, certificate passphrases, and CA passphrases must be at least 8 characters long and satisfy at least 3 of 4 character classes (uppercase, lowercase, digits, special characters).
+- **Password & Passphrase Complexity**: All newly set account passwords, certificate passphrases, CA passphrases, and encrypted backup export passwords must be at least 8 characters long and satisfy at least 3 of 4 character classes (uppercase, lowercase, digits, special characters).
 - **Ephemeral SSH Execution**: Private keys and optional `SSH_ASKPASS` helper scripts are written into a temporary `0700`/`0600` directory strictly for the duration of an OpenSSH invocation and wiped immediately afterwards.
 - **Passwords**: Hashed with Argon2id (Rust backend) / scrypt with per-user salts (Express dev backend).
 - **API Keys**: Generated with 256 bits of cryptographic entropy, displayed once on creation, and stored exclusively as **SHA-256** hashes.
-- **Closed Registration**: The initial setup route is permanently locked once the first administrator account exists.
+- **Closed Registration & Locked Setup Restore**: Both `/api/setup` and `/api/setup/restore` are permanently locked once an administrator account exists.
 
 ---
 

@@ -16,7 +16,7 @@ SSH Console kombiniert ein **interaktives Multi-Tab-SSH-Terminal im Browser** mi
 
 - **Mehrere parallele Tabs**: Mit **`+ Neuer Tab`** öffnen Sie beliebig viele SSH-Verbindungen gleichzeitig (z. B. um Logs auf mehreren Hosts parallel zu beobachten).
 - **Schnelles Wechseln & Statusanzeige**: Jeder Tab zeigt Serverbezeichnung/IP und aktuellen Verbindungsstatus (verbunden, verbindend, getrennt) und kann unabhängig neu verbunden oder geschlossen werden.
-- **Gespeicherte Server oder Ad-hoc-IP**: Wählen Sie einen hinterlegten Server (IP, Port, SSH-Benutzer und Host-Key-Option werden automatisch übernommen) oder geben Sie frei eine beliebige IP/Port/Benutzer-Kombination ein.
+- **Gespeicherte Server oder Ad-hoc-IP**: Wählen Sie einen hinterlegten Server (IP, Port, SSH-Benutzer, Host-Key-Option sowie konfigurierte ein- oder mehrstufige **SSH-Jumphost-Ketten** via `ProxyJump` werden automatisch übernommen) oder geben Sie frei eine beliebige IP/Port/Benutzer-Kombination ein. Auch alle SSH-Befehle und Workflows nutzen hinterlegte Jumphost-Ketten automatisch.
 - **Passphrase-Unterstützung**: Bei passwortgeschützten Schlüsseln ohne hinterlegte Passphrase kann das Passwort direkt in der Verbindungsleiste des jeweiligen Tabs zum Entsperren eingegeben werden (wird nicht gespeichert).
 - **Dynamische Fenstergröße**: Änderungen der Browsergröße werden automatisch an das Remote-PTY (`SIGWINCH`) weitergegeben.
 

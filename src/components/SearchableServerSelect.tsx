@@ -62,7 +62,6 @@ export function SearchableServerSelect({
         String(srv.port),
         srv.sshUser,
         srv.bmcIpAddress,
-        srv.bmcIpAddress2,
         categoryText,
         jumpText,
         srv.notes,

@@ -72,12 +72,37 @@ Drei unabhängige Schalter steuern **ausschließlich den regelmäßigen Auto-Pin
 
 ---
 
-## Dual-BMC-Monitoring (`BMC 1` & `BMC 2`)
+## BMC-Monitoring
 
-- Pro Server lassen sich bis zu **zwei Out-of-Band-Management-IPs** (`BMC 1` und optional `BMC 2` für redundante IPMI-/iDRAC-/iLO-Interfaces) speichern.
+- Pro Server lässt sich eine optionale **Out-of-Band-Management-IP** (IPMI, iDRAC, iLO, Redfish) hinterlegen.
 - Ein Klick auf die BMC-IP öffnet `https://<bmc-ip>` in einem neuen Tab.
 - Der Prüf-Button führt eine serverseitige **HTTPS-Port-443**-Erreichbarkeitsprüfung aus (akzeptiert selbstsignierte BMC-Zertifikate und zeigt HTTP-Status sowie Latenz an).
-- Bei zwei hinterlegten BMCs lässt sich direkt in der Zeile zwischen `BMC 1` und `BMC 2` umschalten.
+
+---
+
+## SSH-Jumphosts (Einzel- & Mehrfach-Ketten)
+
+Für Server in abgeschotteten Management- oder DMZ-Netzen lassen sich unter **Meine Server (IPs)** ein oder **mehrere Jumphosts hintereinander** (OpenSSH `ProxyJump`) konfigurieren:
+
+- **Reihenfolge & Auswahl**: Jeder Hop kann entweder aus den eigenen gespeicherten Servern übernommen oder manuell (`IP`, `Port`, `SSH-Benutzer`) eingetragen und in der gewünschten Reihenfolge sortiert werden (`Hop 1 → Hop 2 → Zielserver`).
+- **Automatische Verwendung**: Alle SSH-Einzelbefehle, Befehlsketten, JSON-Workflows, Sammelausführungen, Hintergrund-Jobs sowie die interaktive Multi-Tab-SSH-Shell verbinden sich automatisch über die konfigurierte Jumphost-Kette.
+- **Kein Ping für Jumphost-Ziele**: Da Zielserver hinter Jumphosts aus dem Netz von SSH Console typischerweise nicht direkt per Ping erreichbar sind, werden sie **weder automatisch noch manuell angepingt**. Der Auto-Ping-Schalter ist bei Servern mit Jumphost dauerhaft deaktiviert/gesperrt, und im Dashboard erscheint stattdessen die Kennzeichnung **Via Jumphost**.
+
+---
+
+## Server per CSV-/TXT-Datei importieren
+
+Unter **Meine Server (IPs)** können größere Serverlisten über **IPs importieren (.csv / .txt)** direkt als Datei hochgeladen oder als Text eingefügt werden – **jede Zeile entspricht einem Server-Eintrag**:
+
+```csv
+IP,BMC-IP,Bezeichnung,Port,User,Notiz(optional)
+10.0.10.11,10.0.20.11,Web-Node-01,22,root,Rack A / U12
+10.0.10.12,,App-Node-02,2222,admin,"Produktion, Cluster 2"
+10.0.10.13,,,22,debian,
+```
+
+- **Optionale Felder**: `BMC-IP` und `Notiz` dürfen leer bleiben; fehlender `Port` fällt auf `22`, fehlender `User` auf den Standard-SSH-Benutzer des Kontos und fehlende `Bezeichnung` auf die IP zurück.
+- **Komfortfunktionen**: Automatische Erkennung und Überspringen einer Kopfzeile, Unterstützung für Kommentarzeilen (`#`), Anführungszeichen (`"..."`) sowie Semikolon-getrennte Tabellen, Live-Vorschau mit zeilenweiser Fehlerprüfung, optionale Kategorie-/Freigabe-Zuweisung, Duplikat-Überspringung (`IP + Port`) und herunterladbare Beispiel-CSV.
 
 ---
 

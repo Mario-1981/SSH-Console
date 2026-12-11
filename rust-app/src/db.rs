@@ -4994,4 +4994,1710 @@ impl Database {
             )),
         }
     }
+
+    /// Exports the full configuration as a portable JSON payload matching Node.js's
+    /// `PortableConfigBackupPayload` format. All Vault-encrypted secrets are decrypted so they can
+    /// be wrapped inside the password-protected `.sshbackup` archive and restored on any instance.
+    pub fn export_portable_backup(
+        &self,
+        vault: &Vault,
+        include_logs: bool,
+    ) -> Result<(String, serde_json::Value), String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let now_iso = Utc::now().to_rfc3339();
+
+        let policy = Self::read_auth_policy_locked(&conn);
+        let sso_client_secret: Option<String> = policy
+            .sso_client_secret_enc
+            .as_ref()
+            .and_then(|(enc, nonce)| vault.decrypt(enc, nonce).ok())
+            .and_then(|bytes| String::from_utf8(bytes.to_vec()).ok());
+
+        let raw_instance = Self::setting_str_locked(&conn, "instance_name", "SSH Console");
+        let instance_name = if raw_instance.trim().is_empty() || raw_instance == "TrixieSSH" {
+            "SSH Console".to_string()
+        } else {
+            raw_instance
+        };
+        let initialized_at_raw = Self::setting_str_locked(&conn, "initialized_at", "");
+        let initialized_at: Option<String> = if initialized_at_raw.trim().is_empty() {
+            None
+        } else {
+            Some(initialized_at_raw)
+        };
+        let ping_allowed = Self::setting_bool_locked(&conn, "ping_allowed", true);
+        let ping_interval_sec = Self::setting_str_locked(&conn, "ping_interval_sec", "60")
+            .parse::<u64>()
+            .unwrap_or(60)
+            .clamp(10, 3600);
+        let ping_offline_threshold =
+            Self::setting_str_locked(&conn, "ping_offline_threshold", "5")
+                .parse::<u32>()
+                .unwrap_or(5)
+                .clamp(0, 100);
+        let ping_offline_multiplier =
+            Self::setting_str_locked(&conn, "ping_offline_multiplier", "5")
+                .parse::<u64>()
+                .unwrap_or(5)
+                .clamp(2, 60);
+        let max_background_jobs = Self::setting_str_locked(&conn, "max_background_jobs", "5")
+            .parse::<usize>()
+            .unwrap_or(5)
+            .clamp(1, 50);
+
+        let settings_val = serde_json::json!({
+            "instanceName": instance_name,
+            "initializedAt": initialized_at,
+            "pingAllowed": ping_allowed,
+            "pingIntervalSec": ping_interval_sec,
+            "pingOfflineThreshold": ping_offline_threshold,
+            "pingOfflineMultiplier": ping_offline_multiplier,
+            "maxBackgroundJobs": max_background_jobs,
+            "ssoEnabled": policy.sso_enabled,
+            "ssoProviderName": policy.sso_provider_name,
+            "ssoIssuerUrl": policy.sso_issuer_url,
+            "ssoAuthUrl": policy.sso_auth_url,
+            "ssoTokenUrl": policy.sso_token_url,
+            "ssoUserinfoUrl": policy.sso_userinfo_url,
+            "ssoClientId": policy.sso_client_id,
+            "ssoClientSecret": sso_client_secret,
+            "ssoScopes": policy.sso_scopes,
+            "ssoAutoCreateUsers": policy.sso_auto_create_users,
+            "ssoTestedAt": policy.sso_tested_at,
+            "localLoginDisabled": policy.local_login_disabled,
+            "twoFactorEnabled": policy.two_factor_enabled,
+            "twoFactorEnforced": policy.two_factor_enforced,
+            "passkeyEnabled": policy.passkey_enabled,
+            "passkeyEnforced": policy.passkey_enforced,
+            "allowInsecureHostKey": policy.allow_insecure_host_key,
+            "publicUrl": policy.public_url,
+        });
+
+        // 1. Groups
+        let mut groups_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, description, is_system, is_immutable, is_admin, permissions_json, created_at, updated_at
+                     FROM user_groups ORDER BY is_system DESC, name ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let pjson: String = r.get(6)?;
+                    let perms: GroupPermissions =
+                        serde_json::from_str(&pjson).unwrap_or_else(|_| GroupPermissions::default_user());
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "name": r.get::<_, String>(1)?,
+                        "description": r.get::<_, String>(2)?,
+                        "isSystem": r.get::<_, i64>(3)? != 0,
+                        "isImmutable": r.get::<_, i64>(4)? != 0,
+                        "isAdmin": r.get::<_, i64>(5)? != 0,
+                        "permissions": perms,
+                        "createdAt": r.get::<_, String>(7)?,
+                        "updatedAt": r.get::<_, String>(8)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                groups_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 2. Users (decrypting TOTP secret)
+        let mut users_out: Vec<serde_json::Value> = Vec::new();
+        let mut user_ids: Vec<String> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, username, display_name, role, group_id, default_ssh_user, active, ping_enabled,
+                            password_hash, created_at, last_login_at, auth_provider, sso_subject, email,
+                            totp_enabled, totp_secret_enc, totp_secret_nonce, totp_recovery_hashes_json
+                     FROM users ORDER BY created_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, i64>(6)? != 0,
+                        r.get::<_, i64>(7)? != 0,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, Option<String>>(10)?,
+                        r.get::<_, Option<String>>(11)?,
+                        r.get::<_, Option<String>>(12)?,
+                        r.get::<_, Option<String>>(13)?,
+                        r.get::<_, Option<i64>>(14)?.unwrap_or(0) != 0,
+                        r.get::<_, Option<Vec<u8>>>(15)?,
+                        r.get::<_, Option<Vec<u8>>>(16)?,
+                        r.get::<_, Option<String>>(17)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (
+                    id,
+                    username,
+                    display_name,
+                    role,
+                    group_id,
+                    default_ssh_user,
+                    active,
+                    ping_enabled,
+                    password_hash,
+                    created_at,
+                    last_login_at,
+                    auth_provider,
+                    sso_subject,
+                    email,
+                    totp_enabled,
+                    totp_enc,
+                    totp_nonce,
+                    recovery_json,
+                ) = row.map_err(|e| e.to_string())?;
+                user_ids.push(id.clone());
+                let totp_secret: Option<String> = match (totp_enc, totp_nonce) {
+                    (Some(enc), Some(nonce)) => vault
+                        .decrypt(&enc, &nonce)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok()),
+                    _ => None,
+                };
+                let totp_recovery_hashes: Vec<String> = recovery_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok())
+                    .unwrap_or_default();
+                users_out.push(serde_json::json!({
+                    "id": id,
+                    "username": username,
+                    "displayName": display_name,
+                    "role": role,
+                    "groupId": group_id,
+                    "authProvider": auth_provider.unwrap_or_else(|| "local".to_string()),
+                    "ssoSubject": sso_subject,
+                    "email": email.unwrap_or_default(),
+                    "defaultSshUser": default_ssh_user,
+                    "active": active,
+                    "pingEnabled": ping_enabled,
+                    "passwordSalt": "",
+                    "passwordHash": password_hash,
+                    "totpEnabled": totp_enabled,
+                    "totpSecret": totp_secret,
+                    "totpRecoveryHashes": totp_recovery_hashes,
+                    "createdAt": created_at,
+                    "lastLoginAt": last_login_at,
+                }));
+            }
+        }
+
+        // 3. API Keys
+        let mut api_keys_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, user_id, name, key_prefix, key_hash, created_at, last_used_at FROM user_api_keys",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "userId": r.get::<_, String>(1)?,
+                        "name": r.get::<_, String>(2)?,
+                        "keyPrefix": r.get::<_, String>(3)?,
+                        "keyHash": r.get::<_, String>(4)?,
+                        "createdAt": r.get::<_, String>(5)?,
+                        "lastUsedAt": r.get::<_, Option<String>>(6)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                api_keys_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 4. WebAuthn Credentials
+        let mut webauthn_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, user_id, kind, name, credential_id, public_key, counter, transports_json, created_at, last_used_at
+                     FROM user_webauthn_credentials",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let transports_json: String = r.get(7)?;
+                    let transports: Vec<String> =
+                        serde_json::from_str(&transports_json).unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "userId": r.get::<_, String>(1)?,
+                        "kind": r.get::<_, String>(2)?,
+                        "name": r.get::<_, String>(3)?,
+                        "credentialId": r.get::<_, String>(4)?,
+                        "publicKey": r.get::<_, String>(5)?,
+                        "counter": r.get::<_, i64>(6)?,
+                        "transports": transports,
+                        "createdAt": r.get::<_, String>(8)?,
+                        "lastUsedAt": r.get::<_, Option<String>>(9)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                webauthn_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 5. SSH Commands
+        let mut commands_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, user_id, name, category, kind, command, steps_json, workflow_json, stop_on_error,
+                            description, timeout_sec, enabled, created_by, shared_with_all, shared_with_user_ids,
+                            created_at, updated_at
+                     FROM ssh_commands",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let steps_json: String = r.get(6)?;
+                    let steps: Vec<CommandStep> =
+                        serde_json::from_str(&steps_json).unwrap_or_default();
+                    let shared_json: String = r.get(14)?;
+                    let shared_ids: Vec<String> =
+                        serde_json::from_str(&shared_json).unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "userId": r.get::<_, String>(1)?,
+                        "name": r.get::<_, String>(2)?,
+                        "category": r.get::<_, String>(3)?,
+                        "kind": r.get::<_, String>(4)?,
+                        "command": r.get::<_, String>(5)?,
+                        "steps": steps,
+                        "workflowJson": r.get::<_, String>(7)?,
+                        "stopOnError": r.get::<_, i64>(8)? != 0,
+                        "description": r.get::<_, String>(9)?,
+                        "timeoutSec": r.get::<_, i64>(10)?,
+                        "enabled": r.get::<_, i64>(11)? != 0,
+                        "createdBy": r.get::<_, String>(12)?,
+                        "sharedWithAll": r.get::<_, i64>(13)? != 0,
+                        "sharedWithUserIds": shared_ids,
+                        "createdAt": r.get::<_, String>(15)?,
+                        "updatedAt": r.get::<_, String>(16)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                commands_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 6. Servers
+        let mut servers_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2,
+                            port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, jump_hosts_json,
+                            last_online_at, shared_with_all, shared_with_user_ids, created_at
+                     FROM user_servers",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    let cats_json: String = r.get(12)?;
+                    let cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
+                    let jh_json: String = r.get(13)?;
+                    let jh: Vec<JumpHost> = serde_json::from_str(&jh_json).unwrap_or_default();
+                    let shared_json: String = r.get(16)?;
+                    let shared_ids: Vec<String> =
+                        serde_json::from_str(&shared_json).unwrap_or_default();
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "userId": r.get::<_, String>(1)?,
+                        "ownerUsername": r.get::<_, String>(2)?,
+                        "label": r.get::<_, String>(3)?,
+                        "ipAddress": r.get::<_, String>(4)?,
+                        "bmcIpAddress": r.get::<_, String>(5)?,
+                        "bmcIpAddress2": r.get::<_, String>(6)?,
+                        "port": r.get::<_, i64>(7)?,
+                        "sshUser": r.get::<_, String>(8)?,
+                        "notes": r.get::<_, String>(9)?,
+                        "pingEnabled": r.get::<_, i64>(10)? != 0,
+                        "ignoreHostKey": r.get::<_, i64>(11)? != 0,
+                        "categories": cats,
+                        "jumpHosts": jh,
+                        "lastOnlineAt": r.get::<_, Option<String>>(14)?,
+                        "sharedWithAll": r.get::<_, i64>(15)? != 0,
+                        "sharedWithUserIds": shared_ids,
+                        "createdAt": r.get::<_, String>(17)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                servers_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 7. Server Categories
+        let mut categories_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare("SELECT id, user_id, name, created_at FROM user_server_categories")
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "userId": r.get::<_, String>(1)?,
+                        "name": r.get::<_, String>(2)?,
+                        "createdAt": r.get::<_, String>(3)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                categories_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        // 8. Certificates (decrypting private key + optional passphrase)
+        let mut certs_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, user_id, owner_username, name, private_key_file, public_key_file, cert_file,
+                            private_key_enc, private_key_nonce, passphrase_enc, passphrase_nonce,
+                            public_key, certificate, inspection_json, auto_renew_json,
+                            shared_with_all, shared_with_user_ids, uploaded_at
+                     FROM user_certificates",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, String>(5)?,
+                        r.get::<_, String>(6)?,
+                        r.get::<_, Vec<u8>>(7)?,
+                        r.get::<_, Vec<u8>>(8)?,
+                        r.get::<_, Option<Vec<u8>>>(9)?,
+                        r.get::<_, Option<Vec<u8>>>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, String>(13)?,
+                        r.get::<_, Option<String>>(14)?,
+                        r.get::<_, i64>(15)? != 0,
+                        r.get::<_, String>(16)?,
+                        r.get::<_, String>(17)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (
+                    id,
+                    user_id,
+                    owner_username,
+                    name,
+                    private_key_file,
+                    public_key_file,
+                    cert_file,
+                    pk_enc,
+                    pk_nonce,
+                    pp_enc,
+                    pp_nonce,
+                    public_key,
+                    certificate,
+                    inspection_json,
+                    auto_renew_json,
+                    shared_with_all,
+                    shared_json,
+                    uploaded_at,
+                ) = row.map_err(|e| e.to_string())?;
+                let pk_plain_bytes = vault.decrypt(&pk_enc, &pk_nonce)?;
+                let private_key_content = String::from_utf8(pk_plain_bytes.to_vec())
+                    .map_err(|_| "Privater SSH-Schlüssel enthält ungültiges UTF-8.".to_string())?;
+                let passphrase: Option<String> = match (pp_enc, pp_nonce) {
+                    (Some(enc), Some(nonce)) => vault
+                        .decrypt(&enc, &nonce)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok()),
+                    _ => None,
+                };
+                let inspection: serde_json::Value =
+                    serde_json::from_str(&inspection_json).unwrap_or_else(|_| serde_json::json!({}));
+                let auto_renew: Option<serde_json::Value> = auto_renew_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str(s).ok());
+                let shared_ids: Vec<String> =
+                    serde_json::from_str(&shared_json).unwrap_or_default();
+                certs_out.push(serde_json::json!({
+                    "id": id,
+                    "userId": user_id,
+                    "ownerUsername": owner_username,
+                    "name": name,
+                    "privateKeyFile": private_key_file,
+                    "publicKeyFile": public_key_file,
+                    "certFile": cert_file,
+                    "privateKeyContent": private_key_content,
+                    "passphrase": passphrase,
+                    "publicKey": public_key,
+                    "certificate": certificate,
+                    "inspection": inspection,
+                    "autoRenew": auto_renew,
+                    "sharedWithAll": shared_with_all,
+                    "sharedWithUserIds": shared_ids,
+                    "uploadedAt": uploaded_at,
+                }));
+            }
+        }
+
+        // 9. Certificate Authorities (decrypting private key + optional passphrase)
+        let mut cas_out: Vec<serde_json::Value> = Vec::new();
+        {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, name, description, private_key_file, public_key_file,
+                            private_key_enc, private_key_nonce, passphrase_enc, passphrase_nonce,
+                            public_key, key_type, fingerprint, private_key_format, private_key_encrypted,
+                            created_by, created_by_username, created_at, updated_at
+                     FROM certificate_authorities",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(4)?,
+                        r.get::<_, Vec<u8>>(5)?,
+                        r.get::<_, Vec<u8>>(6)?,
+                        r.get::<_, Option<Vec<u8>>>(7)?,
+                        r.get::<_, Option<Vec<u8>>>(8)?,
+                        r.get::<_, String>(9)?,
+                        r.get::<_, String>(10)?,
+                        r.get::<_, String>(11)?,
+                        r.get::<_, String>(12)?,
+                        r.get::<_, i64>(13)? != 0,
+                        r.get::<_, String>(14)?,
+                        r.get::<_, String>(15)?,
+                        r.get::<_, String>(16)?,
+                        r.get::<_, String>(17)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (
+                    id,
+                    name,
+                    description,
+                    private_key_file,
+                    public_key_file,
+                    pk_enc,
+                    pk_nonce,
+                    pp_enc,
+                    pp_nonce,
+                    public_key,
+                    key_type,
+                    fingerprint,
+                    private_key_format,
+                    private_key_encrypted,
+                    created_by,
+                    created_by_username,
+                    created_at,
+                    updated_at,
+                ) = row.map_err(|e| e.to_string())?;
+                let pk_plain_bytes = vault.decrypt(&pk_enc, &pk_nonce)?;
+                let private_key_content = String::from_utf8(pk_plain_bytes.to_vec())
+                    .map_err(|_| "CA-Privatschlüssel enthält ungültiges UTF-8.".to_string())?;
+                let passphrase: Option<String> = match (pp_enc, pp_nonce) {
+                    (Some(enc), Some(nonce)) => vault
+                        .decrypt(&enc, &nonce)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok()),
+                    _ => None,
+                };
+                cas_out.push(serde_json::json!({
+                    "id": id,
+                    "name": name,
+                    "description": description,
+                    "privateKeyFile": private_key_file,
+                    "publicKeyFile": public_key_file,
+                    "privateKeyContent": private_key_content,
+                    "passphrase": passphrase,
+                    "publicKey": public_key,
+                    "keyType": key_type,
+                    "fingerprint": fingerprint,
+                    "privateKeyFormat": private_key_format,
+                    "privateKeyEncrypted": private_key_encrypted,
+                    "createdBy": created_by,
+                    "createdByUsername": created_by_username,
+                    "createdAt": created_at,
+                    "updatedAt": updated_at,
+                }));
+            }
+        }
+
+        // 10. Execution Logs (optional)
+        let mut logs_out: Vec<serde_json::Value> = Vec::new();
+        if include_logs {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, user_id, username, command_id, command_name, command_text,
+                            target_ip, target_port, ssh_user, server_label, certificate_id,
+                            certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr,
+                            duration_ms, executed_at
+                     FROM execution_logs ORDER BY executed_at DESC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(serde_json::json!({
+                        "id": r.get::<_, String>(0)?,
+                        "userId": r.get::<_, String>(1)?,
+                        "username": r.get::<_, String>(2)?,
+                        "commandId": r.get::<_, String>(3)?,
+                        "commandName": r.get::<_, String>(4)?,
+                        "commandText": r.get::<_, String>(5)?,
+                        "targetIp": r.get::<_, String>(6)?,
+                        "targetPort": r.get::<_, i64>(7)?,
+                        "sshUser": r.get::<_, String>(8)?,
+                        "serverLabel": r.get::<_, String>(9)?,
+                        "certificateId": r.get::<_, String>(10)?,
+                        "certificateKeyId": r.get::<_, String>(11)?,
+                        "mode": r.get::<_, String>(12)?,
+                        "sshInvocation": r.get::<_, String>(13)?,
+                        "exitCode": r.get::<_, i64>(14)?,
+                        "stdout": r.get::<_, String>(15)?,
+                        "stderr": r.get::<_, String>(16)?,
+                        "durationMs": r.get::<_, i64>(17)?,
+                        "executedAt": r.get::<_, String>(18)?,
+                    }))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                logs_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        let known_hosts_out: Vec<serde_json::Value> =
+            crate::ssh::export_all_known_hosts(&self.data_dir, &user_ids)
+                .into_iter()
+                .map(|(uid, content)| serde_json::json!({ "userId": uid, "content": content }))
+                .collect();
+
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "exportedAt": now_iso,
+            "sourceEngine": "rust",
+            "settings": settings_val,
+            "groups": groups_out,
+            "users": users_out,
+            "apiKeys": api_keys_out,
+            "webauthnCredentials": webauthn_out,
+            "commands": commands_out,
+            "servers": servers_out,
+            "serverCategories": categories_out,
+            "certificates": certs_out,
+            "certificateAuthorities": cas_out,
+            "logs": logs_out,
+            "knownHosts": known_hosts_out,
+        });
+
+        Ok((now_iso, payload))
+    }
+
+    /// Restores a decrypted portable configuration backup ONLY during initial setup
+    /// (when no admin user exists yet). Re-encrypts all secrets under this instance's Vault.
+    pub fn restore_portable_backup(
+        &self,
+        vault: &Vault,
+        payload: &serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let now_iso = Utc::now().to_rfc3339();
+        let users_arr = payload
+            .get("users")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| "Die Backup-Datei enthält keine Benutzerdaten.".to_string())?;
+
+        let has_active_admin = users_arr.iter().any(|u| {
+            let role = u.get("role").and_then(|v| v.as_str()).unwrap_or("user");
+            let active = u.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
+            let username = u.get("username").and_then(|v| v.as_str()).unwrap_or("").trim();
+            role == "admin" && active && !username.is_empty()
+        });
+        if !has_active_admin {
+            return Err(
+                "Die Backup-Datei enthält kein aktives Administratorkonto und kann nicht wiederhergestellt werden."
+                    .into(),
+            );
+        }
+
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+
+        // Re-check initialization atomically inside the database lock
+        let existing_admins: i64 = conn
+            .query_row("SELECT COUNT(*) FROM users WHERE role = 'admin'", [], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        if existing_admins > 0 {
+            return Err(
+                "Ersteinrichtung bereits abgeschlossen. Eine Wiederherstellung über das Setup ist deaktiviert."
+                    .into(),
+            );
+        }
+
+        conn.execute_batch("BEGIN IMMEDIATE;")
+            .map_err(|e| format!("Transaktion konnte nicht gestartet werden: {e}"))?;
+
+        let restore_result = (|| -> Result<(serde_json::Value, HashSet<String>), String> {
+            // Clear existing tables in FK-safe reverse order
+            for tbl in [
+                "sessions",
+                "user_api_keys",
+                "user_webauthn_credentials",
+                "execution_logs",
+                "user_certificates",
+                "certificate_authorities",
+                "user_server_categories",
+                "user_servers",
+                "ssh_commands",
+                "users",
+                "user_groups",
+                "settings",
+            ] {
+                conn.execute(&format!("DELETE FROM {tbl}"), [])
+                    .map_err(|e| format!("Tabelle {tbl} konnte nicht geleert werden: {e}"))?;
+            }
+
+            // 1. Settings
+            let settings = payload
+                .get("settings")
+                .and_then(|v| v.as_object())
+                .ok_or_else(|| "Einstellungen fehlen im Backup.".to_string())?;
+            let get_s = |k: &str, def: &str| -> String {
+                settings
+                    .get(k)
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| def.to_string())
+            };
+            let get_b = |k: &str, def: bool| -> bool {
+                settings.get(k).and_then(|v| v.as_bool()).unwrap_or(def)
+            };
+            let get_u64 = |k: &str, def: u64| -> u64 {
+                settings.get(k).and_then(|v| v.as_u64()).unwrap_or(def)
+            };
+
+            let raw_inst = get_s("instanceName", "SSH Console");
+            let instance_name = if raw_inst.trim().is_empty() {
+                "SSH Console".to_string()
+            } else {
+                raw_inst.trim().to_string()
+            };
+            let initialized_at = settings
+                .get("initializedAt")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| now_iso.clone());
+
+            Self::set_setting_locked(&conn, "instance_name", &instance_name)?;
+            Self::set_setting_locked(&conn, "initialized_at", &initialized_at)?;
+            Self::set_setting_locked(
+                &conn,
+                "ping_allowed",
+                if get_b("pingAllowed", true) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "ping_interval_sec",
+                &get_u64("pingIntervalSec", 60).clamp(10, 3600).to_string(),
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "ping_offline_threshold",
+                &get_u64("pingOfflineThreshold", 5).clamp(0, 100).to_string(),
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "ping_offline_multiplier",
+                &get_u64("pingOfflineMultiplier", 5).clamp(2, 60).to_string(),
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "max_background_jobs",
+                &get_u64("maxBackgroundJobs", 5).clamp(1, 50).to_string(),
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "sso_enabled",
+                if get_b("ssoEnabled", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(&conn, "sso_provider_name", &get_s("ssoProviderName", "SSO"))?;
+            Self::set_setting_locked(&conn, "sso_issuer_url", &get_s("ssoIssuerUrl", ""))?;
+            Self::set_setting_locked(&conn, "sso_auth_url", &get_s("ssoAuthUrl", ""))?;
+            Self::set_setting_locked(&conn, "sso_token_url", &get_s("ssoTokenUrl", ""))?;
+            Self::set_setting_locked(&conn, "sso_userinfo_url", &get_s("ssoUserinfoUrl", ""))?;
+            Self::set_setting_locked(&conn, "sso_client_id", &get_s("ssoClientId", ""))?;
+            if let Some(secret) = settings
+                .get("ssoClientSecret")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+            {
+                let (enc, nonce) = vault.encrypt(secret.as_bytes())?;
+                Self::set_setting_locked(&conn, "sso_client_secret_enc", &STANDARD.encode(enc))?;
+                Self::set_setting_locked(
+                    &conn,
+                    "sso_client_secret_nonce",
+                    &STANDARD.encode(nonce),
+                )?;
+            } else {
+                Self::set_setting_locked(&conn, "sso_client_secret_enc", "")?;
+                Self::set_setting_locked(&conn, "sso_client_secret_nonce", "")?;
+            }
+            Self::set_setting_locked(
+                &conn,
+                "sso_scopes",
+                &get_s("ssoScopes", "openid profile email"),
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "sso_auto_create_users",
+                if get_b("ssoAutoCreateUsers", true) { "1" } else { "0" },
+            )?;
+            if let Some(tested) = settings.get("ssoTestedAt").and_then(|v| v.as_str()) {
+                Self::set_setting_locked(&conn, "sso_tested_at", tested)?;
+            }
+            Self::set_setting_locked(
+                &conn,
+                "local_login_disabled",
+                if get_b("localLoginDisabled", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "two_factor_enabled",
+                if get_b("twoFactorEnabled", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "two_factor_enforced",
+                if get_b("twoFactorEnforced", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "passkey_enabled",
+                if get_b("passkeyEnabled", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "passkey_enforced",
+                if get_b("passkeyEnforced", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "allow_insecure_host_key",
+                if get_b("allowInsecureHostKey", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(&conn, "public_url", &get_s("publicUrl", ""))?;
+
+            // 2. Groups (ensure admin + user system groups exist)
+            let mut groups_count = 0usize;
+            let mut seen_group_ids: HashSet<String> = HashSet::new();
+            if let Some(groups) = payload.get("groups").and_then(|v| v.as_array()) {
+                for g in groups {
+                    let Some(id) = g
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    if !seen_group_ids.insert(id.to_string()) {
+                        continue;
+                    }
+                    let name = g
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(id)
+                        .trim();
+                    let description = g.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                    let is_admin =
+                        id == "admin" || g.get("isAdmin").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let is_system = id == "admin"
+                        || id == "user"
+                        || g.get("isSystem").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let is_immutable = id == "admin"
+                        || g.get("isImmutable").and_then(|v| v.as_bool()).unwrap_or(false);
+                    let perms: GroupPermissions = if is_admin {
+                        GroupPermissions::all()
+                    } else {
+                        g.get("permissions")
+                            .and_then(|v| serde_json::from_value(v.clone()).ok())
+                            .unwrap_or_else(GroupPermissions::default_user)
+                    };
+                    let perms_json =
+                        serde_json::to_string(&perms).unwrap_or_else(|_| "{}".to_string());
+                    let created_at = g
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    let updated_at = g
+                        .get("updatedAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(created_at);
+                    conn.execute(
+                        "INSERT INTO user_groups (id, name, description, is_system, is_immutable, is_admin, permissions_json, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                        params![
+                            id,
+                            name,
+                            description,
+                            if is_system { 1i64 } else { 0i64 },
+                            if is_immutable { 1i64 } else { 0i64 },
+                            if is_admin { 1i64 } else { 0i64 },
+                            perms_json,
+                            created_at,
+                            updated_at,
+                        ],
+                    )
+                    .map_err(|e| format!("Gruppe '{name}' konnte nicht wiederhergestellt werden: {e}"))?;
+                    groups_count += 1;
+                }
+            }
+            if !seen_group_ids.contains("admin") {
+                let perms_json =
+                    serde_json::to_string(&GroupPermissions::all()).unwrap_or_else(|_| "{}".into());
+                conn.execute(
+                    "INSERT INTO user_groups (id, name, description, is_system, is_immutable, is_admin, permissions_json, created_at, updated_at)
+                     VALUES ('admin', 'Administratoren', 'Vollzugriff auf alle Funktionen', 1, 1, 1, ?1, ?2, ?2)",
+                    params![perms_json, now_iso],
+                )
+                .map_err(|e| e.to_string())?;
+                groups_count += 1;
+            }
+            if !seen_group_ids.contains("user") {
+                let perms_json = serde_json::to_string(&GroupPermissions::default_user())
+                    .unwrap_or_else(|_| "{}".into());
+                conn.execute(
+                    "INSERT INTO user_groups (id, name, description, is_system, is_immutable, is_admin, permissions_json, created_at, updated_at)
+                     VALUES ('user', 'Standardbenutzer', 'Standard-Benutzergruppe', 1, 0, 0, ?1, ?2, ?2)",
+                    params![perms_json, now_iso],
+                )
+                .map_err(|e| e.to_string())?;
+                groups_count += 1;
+            }
+
+            // 3. Users (re-encrypting TOTP secrets under this Vault)
+            let mut allowed_user_ids: HashSet<String> = HashSet::new();
+            let mut users_count = 0usize;
+            for u in users_arr {
+                let username = u
+                    .get("username")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if username.is_empty() {
+                    continue;
+                }
+                let id = u
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| Uuid::new_v4().to_string());
+                let display_name = u
+                    .get("displayName")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&username);
+                let role = if u.get("role").and_then(|v| v.as_str()) == Some("admin") {
+                    "admin"
+                } else {
+                    "user"
+                };
+                let group_id = u
+                    .get("groupId")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if role == "admin" { "admin" } else { "user" });
+                let default_ssh_user = u
+                    .get("defaultSshUser")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("root");
+                let active = u.get("active").and_then(|v| v.as_bool()).unwrap_or(true);
+                let ping_enabled = u
+                    .get("pingEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let password_hash = u
+                    .get("passwordHash")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let created_at = u
+                    .get("createdAt")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&now_iso);
+                let last_login_at = u.get("lastLoginAt").and_then(|v| v.as_str());
+                let auth_provider = if u.get("authProvider").and_then(|v| v.as_str()) == Some("sso")
+                {
+                    "sso"
+                } else {
+                    "local"
+                };
+                let sso_subject = u.get("ssoSubject").and_then(|v| v.as_str());
+                let email = u.get("email").and_then(|v| v.as_str()).unwrap_or("");
+                let totp_enabled = u
+                    .get("totpEnabled")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let (totp_enc, totp_nonce): (Option<Vec<u8>>, Option<Vec<u8>>) =
+                    if let Some(secret) = u
+                        .get("totpSecret")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (e, n) = vault.encrypt(secret.as_bytes())?;
+                        (Some(e), Some(n))
+                    } else {
+                        (None, None)
+                    };
+                let recovery_json = u
+                    .get("totpRecoveryHashes")
+                    .and_then(|v| serde_json::to_string(v).ok())
+                    .unwrap_or_else(|| "[]".to_string());
+
+                conn.execute(
+                    "INSERT INTO users (id, username, display_name, role, group_id, default_ssh_user, active, ping_enabled,
+                                        password_hash, created_at, last_login_at, auth_provider, sso_subject, email,
+                                        totp_enabled, totp_secret_enc, totp_secret_nonce, totp_recovery_hashes_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                    params![
+                        id,
+                        username,
+                        display_name,
+                        role,
+                        group_id,
+                        default_ssh_user,
+                        if active { 1i64 } else { 0i64 },
+                        if ping_enabled { 1i64 } else { 0i64 },
+                        password_hash,
+                        created_at,
+                        last_login_at,
+                        auth_provider,
+                        sso_subject,
+                        email,
+                        if totp_enabled && totp_enc.is_some() { 1i64 } else { 0i64 },
+                        totp_enc,
+                        totp_nonce,
+                        recovery_json,
+                    ],
+                )
+                .map_err(|e| format!("Benutzer '{username}' konnte nicht wiederhergestellt werden: {e}"))?;
+                allowed_user_ids.insert(id);
+                users_count += 1;
+            }
+
+            // 4. API Keys
+            if let Some(keys) = payload.get("apiKeys").and_then(|v| v.as_array()) {
+                for k in keys {
+                    let user_id = k.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !allowed_user_ids.contains(user_id) {
+                        continue;
+                    }
+                    let id = k
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let name = k.get("name").and_then(|v| v.as_str()).unwrap_or("API-Key");
+                    let key_prefix = k.get("keyPrefix").and_then(|v| v.as_str()).unwrap_or("");
+                    let key_hash = k.get("keyHash").and_then(|v| v.as_str()).unwrap_or("");
+                    if key_hash.is_empty() {
+                        continue;
+                    }
+                    let created_at = k
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    let last_used_at = k.get("lastUsedAt").and_then(|v| v.as_str());
+                    conn.execute(
+                        "INSERT INTO user_api_keys (id, user_id, name, key_prefix, key_hash, created_at, last_used_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![id, user_id, name, key_prefix, key_hash, created_at, last_used_at],
+                    )
+                    .map_err(|e| format!("API-Schlüssel konnte nicht wiederhergestellt werden: {e}"))?;
+                }
+            }
+
+            // 5. WebAuthn Credentials
+            if let Some(creds) = payload
+                .get("webauthnCredentials")
+                .and_then(|v| v.as_array())
+            {
+                for c in creds {
+                    let user_id = c.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !allowed_user_ids.contains(user_id) {
+                        continue;
+                    }
+                    let id = c
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let kind = if c.get("kind").and_then(|v| v.as_str()) == Some("passkey") {
+                        "passkey"
+                    } else {
+                        "security-key"
+                    };
+                    let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("Key");
+                    let credential_id = c
+                        .get("credentialId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let public_key = c.get("publicKey").and_then(|v| v.as_str()).unwrap_or("");
+                    if credential_id.is_empty() || public_key.is_empty() {
+                        continue;
+                    }
+                    let counter = c.get("counter").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let transports_json = c
+                        .get("transports")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let created_at = c
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    let last_used_at = c.get("lastUsedAt").and_then(|v| v.as_str());
+                    conn.execute(
+                        "INSERT INTO user_webauthn_credentials (id, user_id, kind, name, credential_id, public_key, counter, transports_json, created_at, last_used_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            id,
+                            user_id,
+                            kind,
+                            name,
+                            credential_id,
+                            public_key,
+                            counter,
+                            transports_json,
+                            created_at,
+                            last_used_at,
+                        ],
+                    )
+                    .map_err(|e| format!("WebAuthn-Schlüssel konnte nicht wiederhergestellt werden: {e}"))?;
+                }
+            }
+
+            // 6. SSH Commands
+            let mut commands_count = 0usize;
+            if let Some(cmds) = payload.get("commands").and_then(|v| v.as_array()) {
+                for cmd in cmds {
+                    let id = cmd
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let user_id = cmd.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = cmd.get("name").and_then(|v| v.as_str()).unwrap_or("Befehl");
+                    let category = cmd
+                        .get("category")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Allgemein");
+                    let kind = cmd.get("kind").and_then(|v| v.as_str()).unwrap_or("single");
+                    let command = cmd.get("command").and_then(|v| v.as_str()).unwrap_or("");
+                    let steps_json = cmd
+                        .get("steps")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let workflow_json = cmd
+                        .get("workflowJson")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let stop_on_error = cmd
+                        .get("stopOnError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let description = cmd
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let timeout_sec = cmd.get("timeoutSec").and_then(|v| v.as_i64()).unwrap_or(30);
+                    let enabled = cmd.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let created_by = cmd.get("createdBy").and_then(|v| v.as_str()).unwrap_or("");
+                    let shared_with_all = cmd
+                        .get("sharedWithAll")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let shared_json = cmd
+                        .get("sharedWithUserIds")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let created_at = cmd
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    let updated_at = cmd
+                        .get("updatedAt")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(created_at);
+                    conn.execute(
+                        "INSERT INTO ssh_commands (id, user_id, name, category, kind, command, steps_json, workflow_json, stop_on_error,
+                                                   description, timeout_sec, enabled, created_by, shared_with_all, shared_with_user_ids,
+                                                   created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                        params![
+                            id,
+                            user_id,
+                            name,
+                            category,
+                            kind,
+                            command,
+                            steps_json,
+                            workflow_json,
+                            if stop_on_error { 1i64 } else { 0i64 },
+                            description,
+                            timeout_sec,
+                            if enabled { 1i64 } else { 0i64 },
+                            created_by,
+                            if shared_with_all { 1i64 } else { 0i64 },
+                            shared_json,
+                            created_at,
+                            updated_at,
+                        ],
+                    )
+                    .map_err(|e| format!("SSH-Befehl '{name}' konnte nicht wiederhergestellt werden: {e}"))?;
+                    commands_count += 1;
+                }
+            }
+
+            // 7. Servers
+            let mut servers_count = 0usize;
+            if let Some(servers) = payload.get("servers").and_then(|v| v.as_array()) {
+                for srv in servers {
+                    let user_id = srv.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !allowed_user_ids.contains(user_id) {
+                        continue;
+                    }
+                    let id = srv
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let owner_username = srv
+                        .get("ownerUsername")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let ip_address = srv.get("ipAddress").and_then(|v| v.as_str()).unwrap_or("");
+                    if ip_address.trim().is_empty() {
+                        continue;
+                    }
+                    let label = srv
+                        .get("label")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(ip_address);
+                    let bmc_ip_address = srv
+                        .get("bmcIpAddress")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let bmc_ip_address2 = srv
+                        .get("bmcIpAddress2")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let port = srv.get("port").and_then(|v| v.as_i64()).unwrap_or(22);
+                    let ssh_user = srv
+                        .get("sshUser")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("root");
+                    let notes = srv.get("notes").and_then(|v| v.as_str()).unwrap_or("");
+                    let jump_hosts_vec: Vec<JumpHost> = srv
+                        .get("jumpHosts")
+                        .and_then(|v| serde_json::from_value(v.clone()).ok())
+                        .unwrap_or_default();
+                    let jump_hosts_json = serde_json::to_string(&jump_hosts_vec)
+                        .unwrap_or_else(|_| "[]".to_string());
+                    let ping_enabled = if !jump_hosts_vec.is_empty() {
+                        false
+                    } else {
+                        srv.get("pingEnabled")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true)
+                    };
+                    let ignore_host_key = srv
+                        .get("ignoreHostKey")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let categories_json = srv
+                        .get("categories")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let last_online_at = srv.get("lastOnlineAt").and_then(|v| v.as_str());
+                    let shared_with_all = srv
+                        .get("sharedWithAll")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let shared_json = srv
+                        .get("sharedWithUserIds")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let created_at = srv
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    conn.execute(
+                        "INSERT INTO user_servers (id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2,
+                                                   port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, jump_hosts_json,
+                                                   last_online_at, shared_with_all, shared_with_user_ids, created_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                        params![
+                            id,
+                            user_id,
+                            owner_username,
+                            label,
+                            ip_address,
+                            bmc_ip_address,
+                            bmc_ip_address2,
+                            port,
+                            ssh_user,
+                            notes,
+                            if ping_enabled { 1i64 } else { 0i64 },
+                            if ignore_host_key { 1i64 } else { 0i64 },
+                            categories_json,
+                            jump_hosts_json,
+                            last_online_at,
+                            if shared_with_all { 1i64 } else { 0i64 },
+                            shared_json,
+                            created_at,
+                        ],
+                    )
+                    .map_err(|e| format!("Server '{ip_address}' konnte nicht wiederhergestellt werden: {e}"))?;
+                    servers_count += 1;
+                }
+            }
+
+            // 8. Server Categories
+            if let Some(cats) = payload.get("serverCategories").and_then(|v| v.as_array()) {
+                for cat in cats {
+                    let user_id = cat.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !allowed_user_ids.contains(user_id) {
+                        continue;
+                    }
+                    let id = cat
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let name = cat.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let created_at = cat
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    conn.execute(
+                        "INSERT INTO user_server_categories (id, user_id, name, created_at) VALUES (?1, ?2, ?3, ?4)",
+                        params![id, user_id, name, created_at],
+                    )
+                    .map_err(|e| format!("Server-Kategorie konnte nicht wiederhergestellt werden: {e}"))?;
+                }
+            }
+
+            // 9. Certificates (re-encrypting private key + optional passphrase)
+            let mut certs_count = 0usize;
+            if let Some(certs) = payload.get("certificates").and_then(|v| v.as_array()) {
+                for cert in certs {
+                    let user_id = cert.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    if !allowed_user_ids.contains(user_id) {
+                        continue;
+                    }
+                    let pk_plain = cert
+                        .get("privateKeyContent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if pk_plain.trim().is_empty() {
+                        continue;
+                    }
+                    let id = cert
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let owner_username = cert
+                        .get("ownerUsername")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let name = cert
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Zertifikat");
+                    let private_key_file = cert
+                        .get("privateKeyFile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("id_ed25519");
+                    let public_key_file = cert
+                        .get("publicKeyFile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("id_ed25519.pub");
+                    let cert_file = cert
+                        .get("certFile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let (pk_enc, pk_nonce) = vault.encrypt(pk_plain.as_bytes())?;
+                    let (pp_enc, pp_nonce): (Option<Vec<u8>>, Option<Vec<u8>>) =
+                        if let Some(pp) = cert
+                            .get("passphrase")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let (e, n) = vault.encrypt(pp.as_bytes())?;
+                            (Some(e), Some(n))
+                        } else {
+                            (None, None)
+                        };
+                    let public_key = cert.get("publicKey").and_then(|v| v.as_str()).unwrap_or("");
+                    let certificate = cert
+                        .get("certificate")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let inspection_json = cert
+                        .get("inspection")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "{}".to_string());
+                    let auto_renew_json: Option<String> = cert
+                        .get("autoRenew")
+                        .filter(|v| !v.is_null())
+                        .and_then(|v| serde_json::to_string(v).ok());
+                    let shared_with_all = cert
+                        .get("sharedWithAll")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let shared_json = cert
+                        .get("sharedWithUserIds")
+                        .and_then(|v| serde_json::to_string(v).ok())
+                        .unwrap_or_else(|| "[]".to_string());
+                    let uploaded_at = cert
+                        .get("uploadedAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    conn.execute(
+                        "INSERT INTO user_certificates (id, user_id, owner_username, name, private_key_file, public_key_file, cert_file,
+                                                        private_key_enc, private_key_nonce, passphrase_enc, passphrase_nonce,
+                                                        public_key, certificate, inspection_json, auto_renew_json,
+                                                        shared_with_all, shared_with_user_ids, uploaded_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                        params![
+                            id,
+                            user_id,
+                            owner_username,
+                            name,
+                            private_key_file,
+                            public_key_file,
+                            cert_file,
+                            pk_enc,
+                            pk_nonce,
+                            pp_enc,
+                            pp_nonce,
+                            public_key,
+                            certificate,
+                            inspection_json,
+                            auto_renew_json,
+                            if shared_with_all { 1i64 } else { 0i64 },
+                            shared_json,
+                            uploaded_at,
+                        ],
+                    )
+                    .map_err(|e| format!("Zertifikat '{name}' konnte nicht wiederhergestellt werden: {e}"))?;
+                    certs_count += 1;
+                }
+            }
+
+            // 10. Certificate Authorities (re-encrypting private key + optional passphrase)
+            let mut cas_count = 0usize;
+            if let Some(cas) = payload
+                .get("certificateAuthorities")
+                .and_then(|v| v.as_array())
+            {
+                for ca in cas {
+                    let pk_plain = ca
+                        .get("privateKeyContent")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if pk_plain.trim().is_empty() {
+                        continue;
+                    }
+                    let id = ca
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let name = ca.get("name").and_then(|v| v.as_str()).unwrap_or("CA");
+                    let description = ca
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let private_key_file = ca
+                        .get("privateKeyFile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ca");
+                    let public_key_file = ca
+                        .get("publicKeyFile")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ca.pub");
+                    let (pk_enc, pk_nonce) = vault.encrypt(pk_plain.as_bytes())?;
+                    let (pp_enc, pp_nonce): (Option<Vec<u8>>, Option<Vec<u8>>) =
+                        if let Some(pp) = ca
+                            .get("passphrase")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                        {
+                            let (e, n) = vault.encrypt(pp.as_bytes())?;
+                            (Some(e), Some(n))
+                        } else {
+                            (None, None)
+                        };
+                    let public_key = ca.get("publicKey").and_then(|v| v.as_str()).unwrap_or("");
+                    let key_type = ca
+                        .get("keyType")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("ssh-ed25519");
+                    let fingerprint = ca
+                        .get("fingerprint")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let private_key_format = ca
+                        .get("privateKeyFormat")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("openssh-v1");
+                    let private_key_encrypted = ca
+                        .get("privateKeyEncrypted")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true);
+                    let created_by = ca.get("createdBy").and_then(|v| v.as_str()).unwrap_or("");
+                    let created_by_username = ca
+                        .get("createdByUsername")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let created_at = ca
+                        .get("createdAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    let updated_at = ca
+                        .get("updatedAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(created_at);
+                    conn.execute(
+                        "INSERT INTO certificate_authorities (id, name, description, private_key_file, public_key_file,
+                                                              private_key_enc, private_key_nonce, passphrase_enc, passphrase_nonce,
+                                                              public_key, key_type, fingerprint, private_key_format, private_key_encrypted,
+                                                              created_by, created_by_username, created_at, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                        params![
+                            id,
+                            name,
+                            description,
+                            private_key_file,
+                            public_key_file,
+                            pk_enc,
+                            pk_nonce,
+                            pp_enc,
+                            pp_nonce,
+                            public_key,
+                            key_type,
+                            fingerprint,
+                            private_key_format,
+                            if private_key_encrypted { 1i64 } else { 0i64 },
+                            created_by,
+                            created_by_username,
+                            created_at,
+                            updated_at,
+                        ],
+                    )
+                    .map_err(|e| format!("CA '{name}' konnte nicht wiederhergestellt werden: {e}"))?;
+                    cas_count += 1;
+                }
+            }
+
+            // 11. Execution Logs
+            let mut logs_count = 0usize;
+            if let Some(logs) = payload.get("logs").and_then(|v| v.as_array()) {
+                for l in logs {
+                    let id = l
+                        .get("id")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    let user_id = l.get("userId").and_then(|v| v.as_str()).unwrap_or("");
+                    let username = l.get("username").and_then(|v| v.as_str()).unwrap_or("");
+                    let command_id = l.get("commandId").and_then(|v| v.as_str()).unwrap_or("");
+                    let command_name = l
+                        .get("commandName")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let command_text = l
+                        .get("commandText")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let target_ip = l.get("targetIp").and_then(|v| v.as_str()).unwrap_or("");
+                    let target_port = l.get("targetPort").and_then(|v| v.as_i64()).unwrap_or(22);
+                    let ssh_user = l.get("sshUser").and_then(|v| v.as_str()).unwrap_or("root");
+                    let server_label = l
+                        .get("serverLabel")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let certificate_id = l
+                        .get("certificateId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let certificate_key_id = l
+                        .get("certificateKeyId")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let mode = l
+                        .get("mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("openssh-live");
+                    let ssh_invocation = l
+                        .get("sshInvocation")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let exit_code = l.get("exitCode").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let stdout = l.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
+                    let stderr = l.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+                    let duration_ms = l.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let executed_at = l
+                        .get("executedAt")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or(&now_iso);
+                    conn.execute(
+                        "INSERT INTO execution_logs (id, user_id, username, command_id, command_name, command_text,
+                                                     target_ip, target_port, ssh_user, server_label, certificate_id,
+                                                     certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr,
+                                                     duration_ms, executed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                        params![
+                            id,
+                            user_id,
+                            username,
+                            command_id,
+                            command_name,
+                            command_text,
+                            target_ip,
+                            target_port,
+                            ssh_user,
+                            server_label,
+                            certificate_id,
+                            certificate_key_id,
+                            mode,
+                            ssh_invocation,
+                            exit_code,
+                            stdout,
+                            stderr,
+                            duration_ms,
+                            executed_at,
+                        ],
+                    )
+                    .map_err(|e| format!("Ausführungsprotokoll konnte nicht wiederhergestellt werden: {e}"))?;
+                    logs_count += 1;
+                }
+            }
+
+            let source_engine = payload
+                .get("sourceEngine")
+                .and_then(|v| v.as_str())
+                .unwrap_or("rust");
+            let exported_at = payload
+                .get("exportedAt")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&now_iso);
+
+            let summary = serde_json::json!({
+                "instanceName": instance_name,
+                "sourceEngine": source_engine,
+                "exportedAt": exported_at,
+                "usersCount": users_count,
+                "groupsCount": groups_count,
+                "serversCount": servers_count,
+                "commandsCount": commands_count,
+                "certificatesCount": certs_count,
+                "casCount": cas_count,
+                "logsCount": logs_count,
+            });
+            Ok((summary, allowed_user_ids))
+        })();
+
+        match restore_result {
+            Ok((summary, allowed_user_ids)) => {
+                conn.execute_batch("COMMIT;")
+                    .map_err(|e| format!("Transaktion konnte nicht abgeschlossen werden: {e}"))?;
+                drop(conn);
+
+                if let Some(kh_arr) = payload.get("knownHosts").and_then(|v| v.as_array()) {
+                    let entries: Vec<(String, String)> = kh_arr
+                        .iter()
+                        .filter_map(|item| {
+                            let uid = item.get("userId").and_then(|v| v.as_str())?;
+                            let content = item.get("content").and_then(|v| v.as_str())?;
+                            Some((uid.to_string(), content.to_string()))
+                        })
+                        .collect();
+                    if !entries.is_empty() {
+                        let _ = crate::ssh::restore_known_hosts(
+                            &self.data_dir,
+                            &entries,
+                            &allowed_user_ids,
+                        );
+                    }
+                }
+                Ok(summary)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK;");
+                Err(e)
+            }
+        }
+    }
 }
+

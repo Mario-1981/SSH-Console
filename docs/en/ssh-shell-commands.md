@@ -16,7 +16,7 @@ Open the **SSH Shell** tab to launch live, interactive OpenSSH PTY sessions dire
 
 - **Multiple Simultaneous Tabs**: Click **`+ New Tab`** to open as many parallel SSH sessions as needed (e.g. comparing logs across multiple nodes side by side).
 - **Quick Switching & Status Indicators**: Each tab displays its server label/IP and live connection state (connected, connecting, disconnected), and can be reconnected or closed independently without affecting other tabs.
-- **Saved Servers or Ad-Hoc IPs**: Connect either to any saved server (automatically filling IP, port, SSH user, and host-key preference) or type a custom IP/port/username on the fly.
+- **Saved Servers or Ad-Hoc IPs**: Connect either to any saved server (automatically applying IP, port, SSH user, host-key preference, and any configured single or multi-hop **SSH Jump Host chain** via `ProxyJump`) or type a custom IP/port/username on the fly. All Dashboard command and workflow executions automatically apply configured Jump Host chains as well.
 - **Passphrase Support**: If you choose a passphrase-protected key without a stored passphrase, enter the passphrase in the tab's connection bar to unlock the key for that session (never saved to disk).
 - **Automatic Terminal Resize**: Resizing the browser window dynamically updates the remote PTY rows and columns (`SIGWINCH`).
 

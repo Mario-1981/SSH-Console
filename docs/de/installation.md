@@ -50,6 +50,28 @@ docker run -d \
 
 > **Hinweis:** Über `PUID` und `PGID` übernimmt der Container automatisch Benutzer-ID, Gruppen-ID und Eigentumsrechte für den eingebundenen Host-Storage-Pfad (es wird kein benanntes Docker-Volume benötigt). `TZ` setzt die Zeitzone, und Healthcheck sowie natives ICMP-Ping sind bereits direkt im Container integriert.
 
+### Betrieb mit `network_mode: host` und eigenem Port
+
+Wenn der Container im Host-Netzwerk laufen soll (z. B. auf Port `8080`), lassen Sie `ports:` weg und setzen `SSH_CONSOLE_PORT`:
+
+```yaml
+services:
+  ssh-console:
+    image: ghcr.io/<owner>/<repo>:latest
+    container_name: ssh-console
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      PUID: "1000"
+      PGID: "1000"
+      TZ: "Europe/Berlin"
+      SSH_CONSOLE_PORT: "8080" # alternativ: SSH_CONSOLE_BIND: "0.0.0.0:8080"
+    volumes:
+      - /pfad/zum/speicher:/var/lib/ssh-console
+```
+
+Der eingebaute Healthcheck erkennt `SSH_CONSOLE_PORT` bzw. `SSH_CONSOLE_BIND` automatisch.
+
 ---
 
 ## Option 2: Debian-, Ubuntu- & Derivate-`.deb`-Paket
@@ -186,15 +208,29 @@ Tragen Sie nach der HTTPS-Einrichtung Ihre öffentliche URL (z. B. `https://ssh.
 
 ## Backup & Wiederherstellung
 
+### Empfohlen: Verschlüsselter Konfigurationsexport über das Webinterface (`.sshbackup`)
+
+Administratoren können die gesamte Konfiguration komfortabel und portierbar direkt im Browser sichern und bei einer Neuinstallation wiederherstellen – **ohne** die ursprüngliche `vault.key` mitkopieren zu müssen:
+
+1. **Export erstellen (`Admin → Datenbank & Backup`)**:
+   - Vergeben Sie ein starkes Export-Passwort (mind. 8 Zeichen, mind. 3 von 4 Zeichenklassen) und wählen Sie optional, ob die Ausführungsprotokolle (`logs`) mitexportiert werden sollen.
+   - SSH Console exportiert Einstellungen, Benutzergruppen, Benutzerkonten (inkl. 2FA/Passkeys/API-Keys), Server inkl. Jumphost-Ketten & Kategorien, SSH-Befehle & JSON-Workflows, SSH-Zertifikate, verwaltete CAs sowie `known_hosts` und verschlüsselt das Archiv mit **PBKDF2-HMAC-SHA256 (600.000 Iterationen) + AES-256-GCM**. Aktive Sitzungen werden aus Sicherheitsgründen nicht exportiert.
+2. **Bei der Erstkonfiguration wiederherstellen**:
+   - Auf einer neuen, noch nicht eingerichteten Instanz wechseln Sie auf der Einrichtungsseite auf den Reiter **Backup importieren**.
+   - Laden Sie die `.sshbackup`-Datei hoch, geben Sie das Export-Passwort ein und starten Sie die Wiederherstellung.
+   - Alle enthaltenen Geheimnisse (SSH-Privatschlüssel, CA-Schlüssel, hinterlegte Passphrases, TOTP- und SSO-Secrets) werden automatisch unter dem neuen Master-Key der Zielinstanz neu verschlüsselt; anschließend ist die Anmeldung sofort mit den wiederhergestellten Konten möglich und das Setup dauerhaft gesperrt.
+
+### Dateibasiertes Backup (Host / Volume)
+
 Alle persistenten Daten liegen in `/var/lib/ssh-console` (bzw. im eingebundenen Host-Storage-Pfad):
 
 | Datei | Wichtigkeit | Beschreibung |
 | --- | --- | --- |
-| `ssh-console.sqlite` (+ `-wal`/`-shm`) | **Kritisch** | Benutzer, Benutzergruppen, CA-Zuweisungen, Server, Kategorien, Befehle & Workflows, verschlüsselte SSH-Zertifikate & verwaltete CAs, Auto-Renew-Konfigurationen, Hintergrund-Jobs, Audit-Logs, Einstellungen |
-| `vault.key` (`0600`) | **Kritisch** | 256-Bit AES-256-GCM-Masterschlüssel. **Ohne diese Datei können verschlüsselte SSH-Schlüssel, verwaltete CA-Schlüssel sowie hinterlegte Passphrases nicht mehr entschlüsselt werden!** |
+| `ssh-console.sqlite` (+ `-wal`/`-shm`) | **Kritisch** | Benutzer, Benutzergruppen, CA-Zuweisungen, Server (inkl. Jumphosts), Kategorien, Befehle & Workflows, verschlüsselte SSH-Zertifikate & verwaltete CAs, Auto-Renew-Konfigurationen, Hintergrund-Jobs, Audit-Logs, Einstellungen |
+| `vault.key` (`0600`) | **Kritisch** | 256-Bit AES-256-GCM-Masterschlüssel. **Ohne diese Datei (oder ein `.sshbackup`-Archiv) können verschlüsselte SSH-Schlüssel, verwaltete CA-Schlüssel sowie hinterlegte Passphrases nicht mehr entschlüsselt werden!** |
 | `known_hosts/` | Empfohlen | Benutzerbezogene SSH-Host-Key-Datenbanken |
 
-### Konsistentes Online-Backup (Debian/Ubuntu-Host)
+#### Konsistentes Online-Backup (Debian/Ubuntu-Host)
 
 ```bash
 sudo mkdir -p /var/backups/ssh-console
@@ -204,7 +240,7 @@ sudo cp -p /var/lib/ssh-console/vault.key /var/backups/ssh-console/vault.key
 sudo chmod 0600 /var/backups/ssh-console/vault.key
 ```
 
-### Wiederherstellung
+#### Dateibasierte Wiederherstellung
 
 ```bash
 sudo systemctl stop ssh-console

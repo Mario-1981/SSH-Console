@@ -6,7 +6,7 @@ alt_url: /en/overview.html
 
 # Überblick & Architektur
 
-**SSH Console** ist eine selbstgehostete Webkonsole für Linux-Serverflotten mit **OpenSSH-Benutzerzertifikaten** oder **klassischen SSH-Schlüsselpaaren**. Sie vereint integrierte **SSH-CA-Verwaltung & automatische Neuzertifizierung**, **feingranulare Benutzergruppen**, Erreichbarkeits-Monitoring, Dual-BMC-Verwaltung, parallele Befehls- & JSON-Workflow-Ausführung mit Hintergrund-Jobs sowie ein interaktives Multi-Tab-SSH-Terminal im Browser in einer schlanken Anwendung.
+**SSH Console** ist eine selbstgehostete Webkonsole für Linux-Serverflotten mit **OpenSSH-Benutzerzertifikaten** oder **klassischen SSH-Schlüsselpaaren**. Sie vereint integrierte **SSH-CA-Verwaltung & automatische Neuzertifizierung**, **feingranulare Benutzergruppen**, Erreichbarkeits-Monitoring, BMC-Verwaltung, **mehrstufige SSH-Jumphost-Ketten**, **CSV-/TXT-Server-Import**, **verschlüsselte Komplett-Backups inkl. Setup-Wiederherstellung**, parallele Befehls- & JSON-Workflow-Ausführung mit Hintergrund-Jobs sowie ein interaktives Multi-Tab-SSH-Terminal im Browser in einer schlanken Anwendung.
 
 ---
 
@@ -30,14 +30,18 @@ alt_url: /en/overview.html
   - OIDC / OAuth 2.0 SSO mit PKCE (`S256`), Auto-Discovery und Anti-Aussperr-Verbindungstest.
   - Optionale oder verpflichtende 2FA (TOTP-Authenticator-Apps + Einmal-Wiederherstellungscodes, FIDO2/WebAuthn-Sicherheitsschlüssel) sowie passwortlose Passkeys.
   - Standardmäßig private Ressourcen (Server, Kategorien, Befehle, Zertifikate, Logs) mit gezielter Admin-Freigabe.
-- **Skalierbares Ping-Dashboard (10 bis 1.000+ Hosts) & Dual-BMC**
+- **Skalierbares Ping-Dashboard (10 bis 1.000+ Hosts), BMC, Jumphosts & CSV-/TXT-Import**
   - Gleichmäßig über das konfigurierte Intervall gestaffeltes Auto-Ping-Pacing ohne Netzwerklast-Spitzen und adaptive Offline-Drosselung (Backoff) mit sofortigem Reset bei Erreichbarkeit.
   - Getrennte Auto-Ping-Schalter (global, pro Konto, pro IP), Mehrfach-Kategorien (`ODER`/`UND`), Volltextsuche, Seitenumbruch (`10`, `20`, `50`, `Alle`) und persistente Anzeige „Zuletzt online“.
-  - Bis zu zwei BMC-/IPMI-/iDRAC-/iLO-Adressen (`BMC 1` und `BMC 2`) pro Server mit `https://`-Link und Port-`443`-Erreichbarkeitsprüfung.
+  - **BMC-Verwaltung**: Optionale BMC-/IPMI-/iDRAC-/iLO-Adresse pro Server mit `https://`-Link und Port-`443`-Erreichbarkeitsprüfung.
+  - **SSH-Jumphosts (auch mehrstufig hintereinander)**: Beliebige Jumphost-Ketten (`ProxyJump`) pro Zielserver für Befehle, Workflows und SSH-Shell; über Jumphost erreichbare Server werden automatisch vom Ping ausgenommen.
+  - **CSV-/TXT-Massenimport**: Schneller Import von Serverlisten unter **Meine Server (IPs)** im Format `IP,BMC-IP,Bezeichnung,Port,User,Notiz(optional)` mit Vorschau, Zeilenprüfung und Duplikatschutz.
+- **Passwortgeschützter Konfigurationsexport & Setup-Wiederherstellung**
+  - Administratoren exportieren unter **Admin → Datenbank & Backup** die komplette Konfiguration verschlüsselt als `.sshbackup`-Datei (PBKDF2-HMAC-SHA256 + AES-256-GCM) und können dieses Archiv direkt bei einer **Ersteinrichtung** wiederherstellen.
 - **Befehle, JSON-Workflows, Hintergrund-Jobs & Multi-Tab-SSH-Shell**
   - Einzelbefehle, lineare Befehlsketten (`sleep`, `&&` / `;`) und komplexe **JSON-Workflows** (Laufzeit-Variablen inkl. maskierter Geheimnisse, `if`/`else`, `loop`, Ausgabefilter und Tabellen-/JSON-/Vorlagen-Ausgabe).
   - Parallele Sammelausführung direkt aus dem Dashboard sowie **Hintergrund-Jobs** für länger laufende Aufträge mit Fortschrittsverfolgung.
-  - Interaktive Multi-Tab-PTY-SSH-Shell (`xterm.js` über WebSockets) für gespeicherte Server oder Ad-hoc-IPs – inkl. Touch-Zusatztastenleiste (`ESC`, `TAB`, `CTRL`, Pfeiltasten, `|`, `/`, `~`, `Ctrl+C`/`D`/`Z`/`L`) auf Mobilgeräten.
+  - Interaktive Multi-Tab-PTY-SSH-Shell (`xterm.js` über WebSockets) für gespeicherte Server (inkl. Jumphost-Ketten) oder Ad-hoc-IPs – inkl. Touch-Zusatztastenleiste (`ESC`, `TAB`, `CTRL`, Pfeiltasten, `|`, `/`, `~`, `Ctrl+C`/`D`/`Z`/`L`) auf Mobilgeräten.
 - **Moderne Oberfläche: Light & Dark Mode, durchsuchbare Menüs, Mobile PWA & `DE / EN`**
   - Umschaltbares helles und dunkles Design (**Light & Dark Mode**) sowie durchsuchbare Freitext-Ausklappmenüs für Server, Befehle, Zertifikate und Einstellungen.
   - Installierbare **Progressive Web App (PWA)** für **iPhone, iPad und Android** (Homescreen-App mit Vollbildmodus, responsiver Navigation, Safe-Area-Unterstützung und Installations-Assistent).
@@ -72,11 +76,11 @@ SSH Console besteht aus **einem gemeinsamen React-/TypeScript-Frontend** und **z
    - Berechtigungen pro Benutzergruppe sowie CA-Zuweisungen (`-n` Principals, `-V` Signatur-Gültigkeit und Startzeitpunkt der automatischen Neusignierung) werden ausschließlich serverseitig durchgesetzt.
    - Bei Widerruf, Rechteentzug, CA-Änderung oder Kontodeaktivierung werden aktive automatische Neuzertifizierungen unmittelbar gestoppt.
 3. **Passwort- & Passphrase-Komplexität**
-   - Alle neu gesetzten Kontopasswörter, Zertifikatspassphrases und CA-Passphrases müssen mindestens **8 Zeichen** lang sein und mindestens **3 von 4 Zeichenklassen** (Kleinbuchstaben, Großbuchstaben, Ziffern, Sonderzeichen) erfüllen.
+   - Alle neu gesetzten Kontopasswörter, Zertifikatspassphrases, CA-Passphrases und Backup-Export-Passwörter müssen mindestens **8 Zeichen** lang sein und mindestens **3 von 4 Zeichenklassen** (Kleinbuchstaben, Großbuchstaben, Ziffern, Sonderzeichen) erfüllen.
 4. **Temporäre OpenSSH-Bereitstellung**
    - Für jede Befehlsausführung, CA-Signierung oder SSH-Shell-Sitzung wird ein isoliertes temporäres Verzeichnis (`0700`) erstellt, das Schlüsselmaterial mit `0600` bereitgestellt, über ein temporäres `SSH_ASKPASS`-Skript entsperrt (niemals als CLI-Parameter oder im Log) und anschließend sofort gelöscht.
-5. **Keine offene Selbstregistrierung & gehashte API-Keys**
-   - `/api/setup` wird dauerhaft gesperrt, sobald das erste Administratorkonto existiert.
+5. **Keine offene Selbstregistrierung, gesperrtes Setup-Restore & gehashte API-Keys**
+   - `/api/setup` und `/api/setup/restore` werden dauerhaft gesperrt, sobald das erste Administratorkonto existiert; portierbare `.sshbackup`-Exporte verschlüsseln alle Geheimnisse beim Import direkt unter dem neuen Instanz-Masterschlüssel neu.
    - Persönliche API-Keys (`sshc_...`) besitzen 256 Bit Entropie, werden nur einmal angezeigt und ausschließlich als **SHA-256**-Hash gespeichert.
 6. **Datenschutz & SSH-Host-Key-Prüfung**
    - Normale Benutzer sehen ausschließlich eigene Ressourcen sowie gezielt von Admins freigegebene Einträge; Administratoren erhalten auch in der benutzerübergreifenden Zertifikatsübersicht keinen Zugriff auf fremde private Schlüssel.

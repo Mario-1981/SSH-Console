@@ -8,6 +8,8 @@ import {
   ChevronUp,
   Copy,
   Database,
+  Download,
+  FileArchive,
   HardDrive,
   Lock,
   PlugZap,
@@ -19,6 +21,8 @@ import {
 } from 'lucide-react';
 import { api, type DatabaseMigrationConflictError } from '../api';
 import { useI18n } from '../i18n';
+import { getPasswordComplexityError } from '../passwordPolicy';
+import { PasswordStrengthHint } from './PasswordStrengthHint';
 import type {
   DatabaseMigrationResult,
   DatabaseStatus,
@@ -82,6 +86,12 @@ export function DatabaseAdminView({ onDatabaseMigrated }: DatabaseAdminViewProps
   // SQL helper snippet visibility
   const [showSqlSnippet, setShowSqlSnippet] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
+
+  // Encrypted full configuration export state
+  const [exportPassword, setExportPassword] = useState('');
+  const [exportPasswordConfirm, setExportPasswordConfirm] = useState('');
+  const [exportIncludeLogs, setExportIncludeLogs] = useState(true);
+  const [exportingBackup, setExportingBackup] = useState(false);
 
   function applyStatus(next: DatabaseStatus, hydrateForm: boolean) {
     setStatus(next);
@@ -347,6 +357,51 @@ export function DatabaseAdminView({ onDatabaseMigrated }: DatabaseAdminViewProps
     }
   }
 
+  async function handleExportConfigBackup(e: React.FormEvent) {
+    e.preventDefault();
+    setError(null);
+    setSuccess(null);
+
+    const passwordErr = getPasswordComplexityError(exportPassword, tr);
+    if (passwordErr) {
+      setError(passwordErr);
+      return;
+    }
+    if (exportPassword !== exportPasswordConfirm) {
+      setError(
+        tr(
+          'Die beiden Export-Passwörter stimmen nicht überein.',
+          'The two export passwords do not match.'
+        )
+      );
+      return;
+    }
+
+    setExportingBackup(true);
+    try {
+      const result = await api.exportAdminConfigBackup({
+        password: exportPassword,
+        includeLogs: exportIncludeLogs,
+      });
+      setExportPassword('');
+      setExportPasswordConfirm('');
+      setSuccess(
+        tr(
+          `Verschlüsselte Komplettkonfiguration erfolgreich exportiert: ${result.fileName} (${formatBytes(result.sizeBytes)}). Diese Datei kann bei einer Neuinstallation direkt in der Ersteinrichtung wiederhergestellt werden.`,
+          `Encrypted full configuration exported successfully: ${result.fileName} (${formatBytes(result.sizeBytes)}). This file can be restored directly during initial setup on a new instance.`
+        )
+      );
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : tr('Konfigurationsexport fehlgeschlagen.', 'Configuration export failed.')
+      );
+    } finally {
+      setExportingBackup(false);
+    }
+  }
+
   if (loading && !status) {
     return (
       <div className="py-12 text-center text-sm text-slate-500 dark:text-slate-400">
@@ -363,12 +418,12 @@ export function DatabaseAdminView({ onDatabaseMigrated }: DatabaseAdminViewProps
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
         <div>
           <h1 className="text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
-            {tr('Datenbank & Migration', 'Database & Migration')}
+            {tr('Datenbank, Backup & Migration', 'Database, Backup & Migration')}
           </h1>
           <p className="text-sm text-slate-500 dark:text-slate-400 mt-0.5">
             {tr(
-              'Die Ersteinrichtung nutzt standardmäßig SQLite. Optional können Sie jederzeit auf eine externe MariaDB migrieren oder zurück zu SQLite wechseln.',
-              'Initial setup always uses SQLite by default. Optionally migrate to an external MariaDB server or switch back to SQLite at any time.'
+              'Exportieren Sie die komplette Konfiguration passwortgeschützt für die Wiederherstellung bei der Ersteinrichtung oder verwalten Sie SQLite und MariaDB.',
+              'Export the full configuration with password encryption for initial-setup restore, or manage SQLite and MariaDB.'
             )}
           </p>
         </div>
@@ -409,6 +464,113 @@ export function DatabaseAdminView({ onDatabaseMigrated }: DatabaseAdminViewProps
           </div>
         </div>
       )}
+
+      {/* Encrypted Full Configuration Export */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <FileArchive className="w-5 h-5 text-blue-700 dark:text-blue-400 shrink-0" />
+            <div>
+              <h2 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {tr(
+                  'Komplette Konfiguration passwortgeschützt exportieren (Backup)',
+                  'Export Full Configuration (Password-Encrypted Backup)'
+                )}
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                {tr(
+                  'Exportiert alle Benutzer, Gruppen, Einstellungen, SSO/2FA/Passkeys, Server (inkl. Jumphosts & Kategorien), Befehle, SSH-Zertifikate, CAs, API-Schlüssel und known_hosts als AES-256-GCM verschlüsselte Datei.',
+                  'Exports all users, groups, settings, SSO/2FA/passkeys, servers (incl. jump hosts & categories), commands, SSH certificates, CAs, API keys, and known_hosts as an AES-256-GCM encrypted file.'
+                )}
+              </p>
+            </div>
+          </div>
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-blue-50 dark:bg-blue-950/40 text-blue-800 dark:text-blue-300 border border-blue-200 dark:border-blue-800/70">
+            <Lock className="w-3.5 h-3.5" />
+            AES-256-GCM · PBKDF2
+          </span>
+        </div>
+
+        <form onSubmit={(e) => void handleExportConfigBackup(e)} className="p-5 space-y-4">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div>
+              <label
+                htmlFor="backup-export-password"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+              >
+                {tr('Export-Passwort festlegen', 'Set Export Password')}
+              </label>
+              <input
+                id="backup-export-password"
+                type="password"
+                value={exportPassword}
+                onChange={(e) => setExportPassword(e.target.value)}
+                autoComplete="new-password"
+                placeholder={tr('Starkes Passwort zum Verschlüsseln', 'Strong password for encryption')}
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                required
+                minLength={8}
+              />
+              <PasswordStrengthHint password={exportPassword} />
+            </div>
+
+            <div>
+              <label
+                htmlFor="backup-export-password-confirm"
+                className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5"
+              >
+                {tr('Export-Passwort bestätigen', 'Confirm Export Password')}
+              </label>
+              <input
+                id="backup-export-password-confirm"
+                type="password"
+                value={exportPasswordConfirm}
+                onChange={(e) => setExportPasswordConfirm(e.target.value)}
+                autoComplete="new-password"
+                placeholder={tr('Passwort wiederholen', 'Repeat password')}
+                className="w-full px-3 py-2 text-sm bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+                required
+                minLength={8}
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={exportIncludeLogs}
+                onChange={(e) => setExportIncludeLogs(e.target.checked)}
+                className="rounded border-slate-300 dark:border-slate-700 text-blue-700 dark:text-blue-400 focus:ring-blue-600"
+              />
+              <span>
+                {tr(
+                  'Ausführungsprotokolle (Logs) im Export einschließen',
+                  'Include execution logs in export'
+                )}
+              </span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={exportingBackup || !exportPassword || !exportPasswordConfirm}
+              className="inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 disabled:opacity-50 disabled:cursor-not-allowed rounded-md transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <Download className="w-4 h-4" />
+              {exportingBackup
+                ? tr('Verschlüsselt & exportiert...', 'Encrypting & exporting...')
+                : tr('Verschlüsselte Konfiguration exportieren', 'Export Encrypted Configuration')}
+            </button>
+          </div>
+
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            {tr(
+              'Hinweis: Bewahren Sie das Export-Passwort sicher auf — ohne das Passwort kann das Backup nicht entschlüsselt werden. Bei einer neuen Instanz können Sie die heruntergeladene .sshbackup-Datei direkt auf dem Ersteinrichtungs-Bildschirm („Backup importieren“) einspielen.',
+              'Note: Keep the export password safe — the backup cannot be decrypted without it. On a new instance, upload the downloaded .sshbackup file directly on the initial setup screen ("Restore Backup").'
+            )}
+          </p>
+        </form>
+      </section>
 
       {/* Active Engine & Status Overview */}
       <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">

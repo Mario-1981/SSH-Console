@@ -194,7 +194,6 @@ export function DashboardView({
     title: string;
     count: number;
   } | null>(null);
-  const [selectedBmcSlots, setSelectedBmcSlots] = useState<Record<string, 1 | 2>>({});
   const [checkingBmcKey, setCheckingBmcKey] = useState<string | null>(null);
   const [bmcResults, setBmcResults] = useState<Record<string, BmcCheckResult>>({});
   const [error, setError] = useState<string | null>(null);
@@ -480,7 +479,6 @@ export function DashboardView({
         srv.label.toLowerCase().includes(q) ||
         srv.ipAddress.toLowerCase().includes(q) ||
         (srv.bmcIpAddress || '').toLowerCase().includes(q) ||
-        (srv.bmcIpAddress2 || '').toLowerCase().includes(q) ||
         srv.sshUser.toLowerCase().includes(q) ||
         srv.notes.toLowerCase().includes(q) ||
         cats.some((c) => c.toLowerCase().includes(q)) ||
@@ -1862,23 +1860,8 @@ export function DashboardView({
                   const st = statuses[srv.id];
                   const isChecked = selectedIds.includes(srv.id);
                   const isRowPinging = pingingServerId === srv.id || pingingAll;
-                  const hasBmc1 = Boolean(srv.bmcIpAddress);
-                  const hasBmc2 = Boolean(srv.bmcIpAddress2);
-                  const activeBmcSlot: 1 | 2 | null =
-                    hasBmc1 && hasBmc2
-                      ? selectedBmcSlots[srv.id] ?? 1
-                      : hasBmc1
-                      ? 1
-                      : hasBmc2
-                      ? 2
-                      : null;
-                  const activeBmcIp =
-                    activeBmcSlot === 2
-                      ? srv.bmcIpAddress2
-                      : activeBmcSlot === 1
-                      ? srv.bmcIpAddress
-                      : '';
-                  const bmcKey = activeBmcSlot ? `${srv.id}:${activeBmcSlot}` : '';
+                  const activeBmcIp = srv.bmcIpAddress || '';
+                  const bmcKey = activeBmcIp ? `${srv.id}:1` : '';
                   const bmcRes = bmcKey ? bmcResults[bmcKey] : undefined;
                   const isCheckingBmc = Boolean(bmcKey && checkingBmcKey === bmcKey);
                   return (
@@ -1956,83 +1939,30 @@ export function DashboardView({
                         )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        {activeBmcSlot && activeBmcIp ? (
+                        {activeBmcIp ? (
                           <div className="space-y-1">
                             <div className="flex items-center gap-2">
-                              {hasBmc1 && hasBmc2 ? (
-                                <SearchableSelect
-                                  size="compact"
-                                  mono
-                                  className="w-44"
-                                  minMenuWidth={240}
-                                  value={String(activeBmcSlot)}
-                                  onChange={(val) =>
-                                    setSelectedBmcSlots((prev) => ({
-                                      ...prev,
-                                      [srv.id]: Number(val) === 2 ? 2 : 1,
-                                    }))
-                                  }
-                                  ariaLabel={tr(
-                                    `BMC-IP für ${srv.label} auswählen`,
-                                    `Select BMC IP for ${srv.label}`
-                                  )}
-                                  searchPlaceholder={tr('BMC-IP filtern...', 'Filter BMC IP...')}
-                                  options={[
-                                    {
-                                      value: '1',
-                                      label: `BMC 1 · ${srv.bmcIpAddress}`,
-                                      searchText: `bmc1 ${srv.bmcIpAddress}`,
-                                    },
-                                    {
-                                      value: '2',
-                                      label: `BMC 2 · ${srv.bmcIpAddress2}`,
-                                      searchText: `bmc2 ${srv.bmcIpAddress2}`,
-                                    },
-                                  ]}
-                                />
-                              ) : (
-                                <a
-                                  href={formatBmcUrl(activeBmcIp)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title={tr(
-                                    `${formatBmcUrl(activeBmcIp)} in neuem Tab öffnen`,
-                                    `Open ${formatBmcUrl(activeBmcIp)} in a new tab`
-                                  )}
-                                  className="inline-flex items-center gap-1 font-mono text-xs font-medium text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:underline tabular-nums"
-                                >
-                                  {activeBmcSlot === 2 && (
-                                    <span className="text-[11px] font-normal text-slate-400">
-                                      BMC 2 ·
-                                    </span>
-                                  )}
-                                  <span>{activeBmcIp}</span>
-                                  <ExternalLink className="w-3 h-3 shrink-0" />
-                                </a>
-                              )}
-
-                              {hasBmc1 && hasBmc2 && (
-                                <a
-                                  href={formatBmcUrl(activeBmcIp)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  title={tr(
-                                    `BMC ${activeBmcSlot} (${formatBmcUrl(activeBmcIp)}) in neuem Tab öffnen`,
-                                    `Open BMC ${activeBmcSlot} (${formatBmcUrl(activeBmcIp)}) in a new tab`
-                                  )}
-                                  className="inline-flex items-center justify-center p-1 text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded transition-colors"
-                                >
-                                  <ExternalLink className="w-3.5 h-3.5 shrink-0" />
-                                </a>
-                              )}
+                              <a
+                                href={formatBmcUrl(activeBmcIp)}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                title={tr(
+                                  `${formatBmcUrl(activeBmcIp)} in neuem Tab öffnen`,
+                                  `Open ${formatBmcUrl(activeBmcIp)} in a new tab`
+                                )}
+                                className="inline-flex items-center gap-1 font-mono text-xs font-medium text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 hover:underline tabular-nums"
+                              >
+                                <span>{activeBmcIp}</span>
+                                <ExternalLink className="w-3 h-3 shrink-0" />
+                              </a>
 
                               <button
                                 type="button"
-                                onClick={() => handleCheckBmc(srv.id, activeBmcSlot)}
+                                onClick={() => handleCheckBmc(srv.id, 1)}
                                 disabled={isCheckingBmc}
                                 title={tr(
-                                  `BMC ${activeBmcSlot} (${activeBmcIp}) über https:// Port 443 prüfen`,
-                                  `Check BMC ${activeBmcSlot} (${activeBmcIp}) over https:// port 443`
+                                  `BMC (${activeBmcIp}) über https:// Port 443 prüfen`,
+                                  `Check BMC (${activeBmcIp}) over https:// port 443`
                                 )}
                                 className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 disabled:opacity-50 rounded transition-colors cursor-pointer"
                               >
@@ -2059,7 +1989,6 @@ export function DashboardView({
                                   <>
                                     <CheckCircle2 className="w-3 h-3 shrink-0" />
                                     <span>
-                                      {hasBmc1 && hasBmc2 ? `BMC ${activeBmcSlot} · ` : ''}
                                       HTTPS OK
                                       {bmcRes.httpStatus ? ` · ${bmcRes.httpStatus}` : ''}
                                       {bmcRes.latencyMs !== null ? ` · ${bmcRes.latencyMs} ms` : ''}
@@ -2069,7 +1998,6 @@ export function DashboardView({
                                   <>
                                     <XCircle className="w-3 h-3 shrink-0" />
                                     <span>
-                                      {hasBmc1 && hasBmc2 ? `BMC ${activeBmcSlot} · ` : ''}
                                       {bmcRes.error || tr('Nicht erreichbar', 'Unreachable')}
                                     </span>
                                   </>

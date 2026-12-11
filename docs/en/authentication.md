@@ -12,7 +12,7 @@ SSH Console is built for internal infrastructure teams with strict access contro
 
 ## Initial Setup & User Management
 
-1. **One-Time Admin Setup**: On first launch, SSH Console presents the setup wizard to set the instance name and create the initial `admin` account. Immediately afterwards, `/api/setup` is permanently disabled.
+1. **One-Time Admin Setup or Backup Restore**: On first launch, SSH Console presents the setup wizard with two tabs: **Fresh Setup** (set the instance name and create the initial `admin` account) or **Import Backup** (restore a full password-protected `.sshbackup` archive exported from an existing instance). Immediately after completion, both `/api/setup` and `/api/setup/restore` are permanently locked.
 2. **Managing Users**: Administrators manage all accounts under **Admin → Users**:
    - Create local users, assign them to a **User Group** (`Administrators`, `Standard Users`, or any custom group), and set display name, email, and default SSH username.
    - Reset passwords, activate/deactivate accounts, or delete users.
@@ -26,7 +26,7 @@ SSH Console is built for internal infrastructure teams with strict access contro
 
 ## Password & Passphrase Complexity Policy
 
-All newly set passwords and passphrases—including **initial setup**, **user creation**, **password changes/resets**, **certificate passphrases** (generation, upload, update), and **CA passphrases**—must satisfy the following server-enforced rules:
+All newly set passwords and passphrases—including **initial setup**, **user creation**, **password changes/resets**, **certificate passphrases** (generation, upload, update), **CA passphrases**, and **encrypted configuration backup export passwords**—must satisfy the following server-enforced rules:
 
 - **Mandatory:** At least **8 characters** in length.
 - **Character classes (at least 3 of 4 required):**

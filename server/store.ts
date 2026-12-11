@@ -23,6 +23,15 @@ import {
   type MigrationDirection,
   type ResolvedMariaDbConfig,
 } from './mariadb.ts';
+import type {
+  BackupRestoreSummary,
+  PortableCertificate,
+  PortableCertificateAuthority,
+  PortableConfigBackupPayload,
+  PortableSettings,
+  PortableUser,
+} from './configBackup.ts';
+import { exportAllKnownHosts, restoreKnownHosts } from './knownHosts.ts';
 
 export type UserRole = 'admin' | 'user';
 export type AuthProvider = 'local' | 'sso';
@@ -3535,6 +3544,244 @@ class Store {
     }
 
     throw new Error('Ungültige Migrationsrichtung.');
+  }
+
+  /**
+   * Exports the full configuration as a portable payload (secrets decrypted so they can be
+   * wrapped inside the password-encrypted backup archive and restored on any new instance).
+   */
+  exportPortableBackup(options?: { includeLogs?: boolean }): PortableConfigBackupPayload {
+    const includeLogs = options?.includeLogs !== false;
+    const nowIso = new Date().toISOString();
+
+    const { ssoClientSecretEncrypted, ...settingsRest } = this.db.settings;
+    let ssoClientSecret: string | null = null;
+    if (ssoClientSecretEncrypted) {
+      try {
+        ssoClientSecret = decryptSecret(ssoClientSecretEncrypted);
+      } catch {
+        ssoClientSecret = null;
+      }
+    }
+    const portableSettings: PortableSettings = {
+      ...settingsRest,
+      ssoClientSecret,
+    };
+
+    const portableUsers: PortableUser[] = this.db.users.map((u) => {
+      const { totpSecretEncrypted, ...userRest } = u;
+      let totpSecret: string | null = null;
+      if (totpSecretEncrypted) {
+        try {
+          totpSecret = decryptSecret(totpSecretEncrypted);
+        } catch {
+          totpSecret = null;
+        }
+      }
+      return {
+        ...userRest,
+        totpSecret,
+      };
+    });
+
+    const portableCertificates: PortableCertificate[] = this.db.certificates.map((cert) => {
+      const { privateKeyEncrypted, passphraseEncrypted, ...certRest } = cert;
+      const privateKeyContent = decryptSecret(privateKeyEncrypted);
+      let passphrase: string | null = null;
+      if (passphraseEncrypted) {
+        try {
+          passphrase = decryptSecret(passphraseEncrypted);
+        } catch {
+          passphrase = null;
+        }
+      }
+      return {
+        ...certRest,
+        privateKeyContent,
+        passphrase,
+      };
+    });
+
+    const portableCas: PortableCertificateAuthority[] = this.db.certificateAuthorities.map((ca) => {
+      const { privateKeyEncrypted, passphraseEncrypted, ...caRest } = ca;
+      const privateKeyContent = decryptSecret(privateKeyEncrypted);
+      let passphrase: string | null = null;
+      if (passphraseEncrypted) {
+        try {
+          passphrase = decryptSecret(passphraseEncrypted);
+        } catch {
+          passphrase = null;
+        }
+      }
+      return {
+        ...caRest,
+        privateKeyContent,
+        passphrase,
+      };
+    });
+
+    const knownHosts = exportAllKnownHosts(this.db.users.map((u) => u.id));
+
+    return {
+      schemaVersion: 1,
+      exportedAt: nowIso,
+      sourceEngine: 'node',
+      settings: portableSettings,
+      groups: structuredClone(this.db.groups),
+      users: portableUsers,
+      apiKeys: structuredClone(this.db.apiKeys),
+      webauthnCredentials: structuredClone(this.db.webauthnCredentials),
+      commands: structuredClone(this.db.commands),
+      servers: structuredClone(this.db.servers),
+      serverCategories: structuredClone(this.db.serverCategories),
+      certificates: portableCertificates,
+      certificateAuthorities: portableCas,
+      logs: includeLogs ? structuredClone(this.db.logs) : [],
+      knownHosts,
+    };
+  }
+
+  /**
+   * Restores a full decrypted backup payload ONLY during initial setup (when no user exists yet).
+   * Re-encrypts all private keys, passphrases, TOTP secrets, and SSO secrets under this instance's MASTER_KEY.
+   */
+  restorePortableBackup(payload: PortableConfigBackupPayload): BackupRestoreSummary {
+    if (this.isInitialized()) {
+      throw new Error(
+        'Ersteinrichtung bereits abgeschlossen. Eine Wiederherstellung über das Setup ist deaktiviert.'
+      );
+    }
+
+    const nowIso = new Date().toISOString();
+    const rawSettings = payload.settings ?? ({} as PortableSettings);
+    const { ssoClientSecret, ...settingsRest } = rawSettings;
+
+    const restoredSettings: AppSettings = {
+      ...emptyDb().settings,
+      ...settingsRest,
+      initializedAt:
+        typeof settingsRest.initializedAt === 'string' && settingsRest.initializedAt
+          ? settingsRest.initializedAt
+          : nowIso,
+      ssoClientSecretEncrypted:
+        typeof ssoClientSecret === 'string' && ssoClientSecret.length > 0
+          ? encryptSecret(ssoClientSecret)
+          : null,
+    };
+
+    const restoredUsers: StoredUser[] = (Array.isArray(payload.users) ? payload.users : [])
+      .filter((u): u is PortableUser => Boolean(u && typeof u.username === 'string' && u.username.trim()))
+      .map((u) => {
+        const { totpSecret, ...userRest } = u;
+        return {
+          ...userRest,
+          id: typeof u.id === 'string' && u.id.trim() ? u.id.trim() : crypto.randomUUID(),
+          username: u.username.trim(),
+          displayName:
+            typeof u.displayName === 'string' && u.displayName.trim()
+              ? u.displayName.trim()
+              : u.username.trim(),
+          passwordSalt: typeof u.passwordSalt === 'string' ? u.passwordSalt : '',
+          passwordHash: typeof u.passwordHash === 'string' ? u.passwordHash : '',
+          defaultSshUser:
+            typeof u.defaultSshUser === 'string' && u.defaultSshUser.trim()
+              ? u.defaultSshUser.trim()
+              : 'root',
+          active: u.active !== false,
+          totpSecretEncrypted:
+            typeof totpSecret === 'string' && totpSecret.length > 0
+              ? encryptSecret(totpSecret)
+              : null,
+          totpRecoveryHashes: Array.isArray(u.totpRecoveryHashes) ? u.totpRecoveryHashes : [],
+          createdAt: typeof u.createdAt === 'string' && u.createdAt ? u.createdAt : nowIso,
+          lastLoginAt: typeof u.lastLoginAt === 'string' ? u.lastLoginAt : null,
+        };
+      });
+
+    const restoredCertificates: UserCertificateBundle[] = (
+      Array.isArray(payload.certificates) ? payload.certificates : []
+    )
+      .filter(
+        (c): c is PortableCertificate =>
+          Boolean(c && typeof c.privateKeyContent === 'string' && c.privateKeyContent.trim())
+      )
+      .map((c) => {
+        const { privateKeyContent, passphrase, ...certRest } = c;
+        return {
+          ...certRest,
+          id: typeof c.id === 'string' && c.id.trim() ? c.id.trim() : crypto.randomUUID(),
+          privateKeyEncrypted: encryptSecret(privateKeyContent),
+          ...(typeof passphrase === 'string' && passphrase.length > 0
+            ? { passphraseEncrypted: encryptSecret(passphrase) }
+            : {}),
+        };
+      });
+
+    const restoredCas: StoredCertificateAuthority[] = (
+      Array.isArray(payload.certificateAuthorities) ? payload.certificateAuthorities : []
+    )
+      .filter(
+        (ca): ca is PortableCertificateAuthority =>
+          Boolean(ca && typeof ca.privateKeyContent === 'string' && ca.privateKeyContent.trim())
+      )
+      .map((ca) => {
+        const { privateKeyContent, passphrase, ...caRest } = ca;
+        return {
+          ...caRest,
+          id: typeof ca.id === 'string' && ca.id.trim() ? ca.id.trim() : crypto.randomUUID(),
+          privateKeyEncrypted: encryptSecret(privateKeyContent),
+          ...(typeof passphrase === 'string' && passphrase.length > 0
+            ? { passphraseEncrypted: encryptSecret(passphrase) }
+            : {}),
+        };
+      });
+
+    const candidateSchema: DatabaseSchema = {
+      settings: restoredSettings,
+      groups: Array.isArray(payload.groups) ? payload.groups : [],
+      users: restoredUsers,
+      sessions: [],
+      apiKeys: Array.isArray(payload.apiKeys) ? payload.apiKeys : [],
+      webauthnCredentials: Array.isArray(payload.webauthnCredentials)
+        ? payload.webauthnCredentials
+        : [],
+      commands: Array.isArray(payload.commands) ? payload.commands : [],
+      servers: Array.isArray(payload.servers) ? payload.servers : [],
+      serverCategories: Array.isArray(payload.serverCategories) ? payload.serverCategories : [],
+      certificates: restoredCertificates,
+      certificateAuthorities: restoredCas,
+      logs: Array.isArray(payload.logs) ? payload.logs : [],
+    };
+
+    const normalized = this.normalizeLoadedSchema(candidateSchema);
+
+    const hasActiveAdmin = normalized.users.some((u) => u.role === 'admin' && u.active);
+    if (!hasActiveAdmin) {
+      throw new Error(
+        'Die Backup-Datei enthält kein aktives Administratorkonto und kann nicht wiederhergestellt werden.'
+      );
+    }
+
+    this.db = normalized;
+    this.save();
+
+    if (Array.isArray(payload.knownHosts) && payload.knownHosts.length > 0) {
+      const allowedUserIds = new Set(normalized.users.map((u) => u.id));
+      restoreKnownHosts(payload.knownHosts, allowedUserIds);
+    }
+
+    return {
+      instanceName: normalized.settings.instanceName,
+      sourceEngine: payload.sourceEngine || 'node',
+      exportedAt: payload.exportedAt || nowIso,
+      usersCount: normalized.users.length,
+      groupsCount: normalized.groups.length,
+      serversCount: normalized.servers.length,
+      commandsCount: normalized.commands.length,
+      certificatesCount: normalized.certificates.length,
+      casCount: normalized.certificateAuthorities.length,
+      logsCount: normalized.logs.length,
+    };
   }
 }
 

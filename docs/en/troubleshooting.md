@@ -67,7 +67,11 @@ alt_url: /de/fehlerbehebung.html
 - **Fix**: As soon as the IP answers online again (auto or manual ping), it resets to the standard interval immediately. To adjust or disable backoff, set `After [0] × offline` in the Dashboard's **Auto-Ping Controls** bar (Admin only).
 
 ### Can I still ping a server manually if auto-ping is disabled?
-- **Yes.** Global, account, and per-IP switches only pause *periodic* auto-ping. Clicking **Check** or **Check All** always runs an immediate reachability check.
+- **Yes.** Global, account, and per-IP switches only pause *periodic* auto-ping. Clicking **Check** or **Check All** always runs an immediate reachability check—except for servers configured with an **SSH Jump Host**.
+
+### Why is a server with a Jump Host never pinged and why is Auto-Ping locked?
+- **Cause (by design):** Targets behind a Jump Host chain typically live in isolated private networks that the SSH Console host cannot reach directly over ICMP or TCP; direct probes would falsely show them as permanently offline.
+- **Behavior:** Whenever one or more Jump Hosts are assigned to a server, both automatic and manual pings are skipped server-side and the Auto-Ping toggle is locked in the UI (status badge **Via Jump Host**). Removing the Jump Host chain re-enables ping controls.
 
 ---
 
@@ -87,7 +91,11 @@ alt_url: /de/fehlerbehebung.html
 
 ---
 
-## Database & Vault
+## Database, Backup & Vault
 
 ### What happens if `vault.key` is lost?
-- **Critical:** `vault.key` encrypts all SSH private keys, managed CA private keys, stored key/CA passphrases, TOTP secrets, and the SSO client secret. If `vault.key` is lost and cannot be restored from backup, encrypted keys and CAs must be re-uploaded and 2FA/SSO secrets re-entered. Always back up `vault.key` alongside `ssh-console.sqlite`.
+- **Critical:** `vault.key` encrypts all SSH private keys, managed CA private keys, stored key/CA passphrases, TOTP secrets, and the SSO client secret inside the local SQLite database. Without `vault.key`, a raw copy of `ssh-console.sqlite` cannot decrypt those entries and keys/CAs/secrets would have to be re-uploaded. Always back up `vault.key` alongside `ssh-console.sqlite` for file-level backups—or regularly export a portable password-protected `.sshbackup` archive under **Admin → Database & Backup**, which re-encrypts everything under the destination instance's master key on restore.
+
+### Why is “Import Backup” only available during initial setup?
+- **Security by design:** `/api/setup/restore` replaces the entire configuration (users, groups, servers, commands, SSH keys, CAs, SSO/2FA settings), so it is only enabled on a fresh, uninitialized instance and permanently locks (`403`) once initialized.
+- **Restoring onto an existing instance:** Stop SSH Console, move or remove `ssh-console.sqlite` from the storage directory, start the instance again, and upload your `.sshbackup` archive with its export password in the setup wizard's **Import Backup** tab. If the password is wrong or the archive was tampered with, AES-256-GCM authentication fails and no partial data is written.

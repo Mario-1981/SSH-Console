@@ -87,6 +87,12 @@ import { pingMonitor } from './server/pingMonitor.ts';
 import { checkBmcHttps } from './server/bmcCheck.ts';
 import { attachSshShellWebSocket, issueShellTicket } from './server/sshShell.ts';
 import { backgroundJobs } from './server/backgroundJobs.ts';
+import {
+  decryptConfigBackup,
+  encryptConfigBackup,
+  MAX_BACKUP_FILE_BYTES,
+} from './server/configBackup.ts';
+import { parseServerImportText } from './src/serverCsvImport.ts';
 
 const COOKIE_NAME = 'trixiessh_session';
 const RUST_APP_DIR = path.resolve(process.cwd(), 'rust-app');
@@ -549,6 +555,8 @@ async function startServer() {
     }
     next();
   });
+  // Allow larger JSON payloads strictly for first-run encrypted backup restore
+  app.use('/api/setup/restore', express.json({ limit: '26mb' }));
   app.use(express.json({ limit: '2mb' }));
 
   // Same-origin / custom-header check for cookie-authenticated API mutations
@@ -631,6 +639,46 @@ async function startServer() {
       });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fehler bei der Ersteinrichtung.' });
+    }
+  });
+
+  // First-Run Restore from Password-Encrypted Configuration Export (strictly locked once initialized)
+  app.post('/api/setup/restore', (req: Request, res: Response) => {
+    if (store.isInitialized()) {
+      res.status(403).json({
+        error: 'Ersteinrichtung bereits abgeschlossen. Eine Wiederherstellung über das Setup ist deaktiviert.',
+      });
+      return;
+    }
+
+    const { backupContent, password } = req.body ?? {};
+    if (typeof backupContent !== 'string' || !backupContent.trim()) {
+      res.status(400).json({ error: 'Bitte wählen Sie eine verschlüsselte Konfigurationsdatei aus.' });
+      return;
+    }
+    if (Buffer.byteLength(backupContent, 'utf8') > MAX_BACKUP_FILE_BYTES) {
+      res.status(413).json({ error: 'Die Backup-Datei überschreitet das Limit von 25 MB.' });
+      return;
+    }
+    if (typeof password !== 'string' || !password) {
+      res.status(400).json({ error: 'Bitte geben Sie das Backup-Passwort ein.' });
+      return;
+    }
+
+    try {
+      const { payload } = decryptConfigBackup(backupContent, password);
+      const restored = store.restorePortableBackup(payload);
+      res.status(201).json({
+        restored,
+        settings: serializePublicSettings(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error:
+          err instanceof Error
+            ? err.message
+            : 'Wiederherstellung der Konfiguration fehlgeschlagen.',
+      });
     }
   });
 
@@ -2030,6 +2078,104 @@ async function startServer() {
         void pingMonitor.pingUserServers(req.user!.id, server.id);
       }
       res.status(201).json({ server });
+    }
+  );
+
+  // Bulk CSV/TXT Server Import: IP,BMC-IP,Bezeichnung,Port,User,Notiz(optional)
+  app.post(
+    '/api/servers/import',
+    requireAuth,
+    requireSecurityCompliant,
+    requirePermission('manageOwnServers'),
+    (req: AuthedRequest, res) => {
+      const { content, skipDuplicates, pingEnabled, categories, sharedWithAll } = req.body ?? {};
+      if (typeof content !== 'string' || !content.trim()) {
+        res.status(400).json({ error: 'Bitte wählen Sie eine CSV- oder TXT-Datei mit Server-Einträgen aus.' });
+        return;
+      }
+      if (Buffer.byteLength(content, 'utf8') > 2 * 1024 * 1024) {
+        res.status(413).json({ error: 'Die Import-Datei darf maximal 2 MB groß sein.' });
+        return;
+      }
+
+      const parsed = parseServerImportText(content, {
+        defaultSshUser: req.user!.defaultSshUser || 'root',
+        maxLines: 2000,
+        validateIp: validateTargetIp,
+      });
+
+      if (parsed.rows.length === 0 && parsed.errors.length === 0) {
+        res.status(400).json({
+          error: 'Die Datei enthält keine importierbaren Server-Zeilen.',
+        });
+        return;
+      }
+
+      const shouldSkipDuplicates = skipDuplicates !== false;
+      const defaultPing = pingEnabled !== undefined ? Boolean(pingEnabled) : true;
+      const cleanCategories = Array.isArray(categories)
+        ? categories.filter((c): c is string => typeof c === 'string')
+        : [];
+      const canShare = store.hasPermission(req.user!, 'shareResources');
+      const shareAll = canShare ? Boolean(sharedWithAll) : false;
+
+      const existingKeys = new Set<string>();
+      if (shouldSkipDuplicates) {
+        for (const existing of store.listAccessibleServers(req.user!.id)) {
+          if (existing.userId === req.user!.id) {
+            existingKeys.add(`${existing.ipAddress.trim().toLowerCase()}:${existing.port}`);
+          }
+        }
+      }
+
+      const createdServers = [];
+      let skippedDuplicatesCount = 0;
+
+      for (const row of parsed.rows) {
+        const key = `${row.ipAddress.trim().toLowerCase()}:${row.port}`;
+        if (shouldSkipDuplicates && existingKeys.has(key)) {
+          skippedDuplicatesCount += 1;
+          continue;
+        }
+        existingKeys.add(key);
+
+        const server = store.createServer({
+          userId: req.user!.id,
+          ownerUsername: req.user!.username,
+          label: row.label || row.ipAddress,
+          ipAddress: row.ipAddress,
+          bmcIpAddress: row.bmcIpAddress,
+          bmcIpAddress2: '',
+          port: row.port,
+          sshUser: row.sshUser,
+          notes: row.notes,
+          categories: cleanCategories,
+          jumpHosts: [],
+          pingEnabled: defaultPing,
+          ignoreHostKey: false,
+          sharedWithAll: shareAll,
+          sharedWithUserIds: [],
+        });
+        createdServers.push(server);
+      }
+
+      if (
+        createdServers.length > 0 &&
+        defaultPing &&
+        store.getSettings().pingAllowed &&
+        req.user!.pingEnabled !== false
+      ) {
+        void pingMonitor.pingUserServers(req.user!.id);
+      }
+
+      res.status(201).json({
+        importedCount: createdServers.length,
+        skippedDuplicatesCount,
+        skippedHeader: parsed.skippedHeader,
+        errorCount: parsed.errors.length,
+        errors: parsed.errors.slice(0, 50),
+        servers: createdServers,
+      });
     }
   );
 
@@ -5102,6 +5248,43 @@ async function startServer() {
           code: e.code,
           existingRowCount: e.existingRowCount,
           existingTables: e.existingTables,
+        });
+      }
+    }
+  );
+
+  // Admin: Password-Protected Encrypted Full Configuration Export
+  app.post(
+    '/api/admin/config/export',
+    requireAuth,
+    requireSecurityCompliant,
+    requireAdmin,
+    (req: AuthedRequest, res: Response) => {
+      const { password, includeLogs } = req.body ?? {};
+      const passwordErr = validatePasswordComplexity(password);
+      if (passwordErr) {
+        res.status(400).json({ error: passwordErr });
+        return;
+      }
+
+      try {
+        const portable = store.exportPortableBackup({
+          includeLogs: includeLogs !== false,
+        });
+        const envelope = encryptConfigBackup(portable, password);
+        const dateStamp = new Date().toISOString().slice(0, 10);
+        const fileName = `ssh-console-backup-${dateStamp}.sshbackup`;
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.setHeader('X-Backup-Filename', fileName);
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(JSON.stringify(envelope, null, 2));
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Konfigurationsexport fehlgeschlagen.',
         });
       }
     }

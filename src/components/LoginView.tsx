@@ -18,6 +18,7 @@ import type { AppSettings, User } from '../types';
 interface LoginViewProps {
   settings: AppSettings;
   onLogin: (user: User) => void;
+  initialNotice?: string | null;
 }
 
 interface TwoFactorChallengeState {
@@ -29,11 +30,12 @@ interface TwoFactorChallengeState {
   webauthnOptions: Record<string, unknown> | null;
 }
 
-export function LoginView({ settings, onLogin }: LoginViewProps) {
+export function LoginView({ settings, onLogin, initialNotice = null }: LoginViewProps) {
   const { tr } = useI18n();
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(initialNotice);
   const [submitting, setSubmitting] = useState(false);
   const [ssoBusy, setSsoBusy] = useState(false);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
@@ -391,6 +393,15 @@ export function LoginView({ settings, onLogin }: LoginViewProps) {
                       'Local login is disabled. Please sign in using your SSO provider.'
                     )}
               </p>
+
+              {notice && (
+                <div
+                  role="status"
+                  className="mt-5 px-4 py-3 rounded-md bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800/70 text-sm text-emerald-800 dark:text-emerald-300"
+                >
+                  {notice}
+                </div>
+              )}
 
               {error && (
                 <div
