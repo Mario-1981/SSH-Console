@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
-import type { ParsedCertMetadata } from './opensshCert.ts';
+import { validateAndParseCertificateBundle, type ParsedCertMetadata } from './opensshCert.ts';
 import { parseAndValidateWorkflow } from '../src/workflowEngine.ts';
 import type { Pool } from 'mysql2/promise';
 import {
@@ -30,6 +30,11 @@ import type {
   PortableConfigBackupPayload,
   PortableSettings,
   PortableUser,
+  PortableUserExportCertificate,
+  PortableUserExportCommand,
+  PortableUserExportPayload,
+  PortableUserExportServer,
+  UserExportImportSummary,
 } from './configBackup.ts';
 import { exportAllKnownHosts, restoreKnownHosts } from './knownHosts.ts';
 
@@ -3781,6 +3786,575 @@ class Store {
       certificatesCount: normalized.certificates.length,
       casCount: normalized.certificateAuthorities.length,
       logsCount: normalized.logs.length,
+    };
+  }
+
+  /**
+   * Exports strictly the calling user's OWN resources (servers & categories, commands, certificates),
+   * excluding any resources shared with them by other users, in a user-agnostic portable payload.
+   */
+  exportUserPortableData(
+    userId: string,
+    options?: {
+      includeServers?: boolean;
+      includeCommands?: boolean;
+      includeCertificates?: boolean;
+    }
+  ): PortableUserExportPayload {
+    const includeServers = options?.includeServers !== false;
+    const includeCommands = options?.includeCommands !== false;
+    const includeCertificates = options?.includeCertificates !== false;
+    const nowIso = new Date().toISOString();
+
+    const ownCategories: string[] = includeServers
+      ? this.db.serverCategories
+          .filter((c) => c.userId === userId)
+          .map((c) => c.name.trim())
+          .filter(Boolean)
+      : [];
+
+    const ownServers: PortableUserExportServer[] = includeServers
+      ? this.db.servers
+          .filter((s) => s.userId === userId)
+          .map((s) => {
+            const cleanJumpHosts = (Array.isArray(s.jumpHosts) ? s.jumpHosts : []).map((jh) => ({
+              ipAddress: jh.ipAddress,
+              port: jh.port,
+              sshUser: jh.sshUser,
+              ...(jh.label ? { label: jh.label } : {}),
+            }));
+            return {
+              label: s.label,
+              ipAddress: s.ipAddress,
+              bmcIpAddress: s.bmcIpAddress || '',
+              port: s.port,
+              sshUser: s.sshUser,
+              notes: s.notes || '',
+              categories: Array.isArray(s.categories) ? [...s.categories] : [],
+              jumpHosts: cleanJumpHosts,
+              pingEnabled: cleanJumpHosts.length > 0 ? false : Boolean(s.pingEnabled),
+              ignoreHostKey: Boolean(s.ignoreHostKey),
+            };
+          })
+      : [];
+
+    const ownCommands: PortableUserExportCommand[] = includeCommands
+      ? this.db.commands
+          .filter((c) => c.userId === userId)
+          .map((c) => ({
+            name: c.name,
+            category: c.category,
+            kind: c.kind,
+            command: c.command,
+            steps: Array.isArray(c.steps) ? structuredClone(c.steps) : [],
+            ...(c.workflowJson ? { workflowJson: c.workflowJson } : {}),
+            stopOnError: Boolean(c.stopOnError),
+            description: c.description || '',
+            timeoutSec: c.timeoutSec,
+            enabled: Boolean(c.enabled),
+          }))
+      : [];
+
+    const ownCertificates: PortableUserExportCertificate[] = includeCertificates
+      ? this.db.certificates
+          .filter((c) => c.userId === userId)
+          .map((c) => {
+            const privateKeyContent = decryptSecret(c.privateKeyEncrypted);
+            let passphrase: string | null = null;
+            if (c.passphraseEncrypted) {
+              try {
+                passphrase = decryptSecret(c.passphraseEncrypted);
+              } catch {
+                passphrase = null;
+              }
+            }
+            return {
+              name: c.name,
+              privateKeyFileName: c.privateKeyFileName || 'zertifikat',
+              publicKeyFileName: c.publicKeyFileName || 'zertifikat.pub',
+              certFileName: c.certContent?.trim() ? c.certFileName || 'zertifikat-cert.pub' : '',
+              privateKeyContent,
+              publicKeyContent: c.publicKeyContent,
+              certContent: c.certContent || '',
+              passphrase,
+            };
+          })
+      : [];
+
+    return {
+      schemaVersion: 1,
+      exportedAt: nowIso,
+      sourceEngine: 'node',
+      serverCategories: ownCategories,
+      servers: ownServers,
+      commands: ownCommands,
+      certificates: ownCertificates,
+    };
+  }
+
+  /**
+   * Imports a decrypted user-agnostic export payload into the target user's own account.
+   * Assigns fresh IDs, enforces the target user's group permissions, strips sharing/auto-renew state,
+   * and re-encrypts all private keys/passphrases under this instance's MASTER_KEY.
+   */
+  importUserPortableData(
+    user: StoredUser,
+    payload: PortableUserExportPayload,
+    options?: {
+      includeServers?: boolean;
+      includeCommands?: boolean;
+      includeCertificates?: boolean;
+      skipDuplicates?: boolean;
+    }
+  ): UserExportImportSummary {
+    const includeServers = options?.includeServers !== false;
+    const includeCommands = options?.includeCommands !== false;
+    const includeCertificates = options?.includeCertificates !== false;
+    const skipDuplicates = options?.skipDuplicates !== false;
+    const nowIso = new Date().toISOString();
+    const isAdmin = user.role === 'admin';
+
+    const canManageServers = this.hasPermission(user, 'manageOwnServers');
+    const canSingle = this.hasPermission(user, 'createSingleCommands');
+    const canChain = this.hasPermission(user, 'createChainCommands');
+    const canWorkflow = this.hasPermission(user, 'createWorkflowCommands');
+    const canUploadCerts = this.hasPermission(user, 'uploadCertificates');
+    const canUploadSignedCert = this.hasPermission(user, 'uploadSignedCert');
+    const requireCertPassphrase = !isAdmin && this.hasPermission(user, 'requireCertificatePassphrase');
+    const canStoreCertPassphrase = this.hasPermission(user, 'storeCertificatePassphrase');
+    const allowInsecureHostKey = Boolean(this.db.settings.allowInsecureHostKey);
+
+    let serversImported = 0;
+    let serversSkipped = 0;
+    let categoriesCreated = 0;
+    let commandsImported = 0;
+    let commandsSkipped = 0;
+    let certificatesImported = 0;
+    let certificatesSkipped = 0;
+    const warnings: string[] = [];
+    const pushUniqueWarning = (msg: string) => {
+      if (warnings.length < 30 && !warnings.includes(msg)) {
+        warnings.push(msg);
+      }
+    };
+
+    const ensureUniqueLabel = (base: string, existingSet: Set<string>): string => {
+      const clean = base.trim() || 'Import';
+      if (!existingSet.has(clean.toLowerCase())) {
+        return clean;
+      }
+      for (let i = 1; i <= 500; i++) {
+        const candidate = i === 1 ? `${clean} (Import)` : `${clean} (Import ${i})`;
+        if (!existingSet.has(candidate.toLowerCase())) {
+          return candidate;
+        }
+      }
+      return `${clean} (${crypto.randomUUID().slice(0, 6)})`;
+    };
+
+    let dirty = false;
+
+    // 1. Servers & Categories
+    if (includeServers) {
+      const rawServers = Array.isArray(payload.servers) ? payload.servers : [];
+      const rawCategories = Array.isArray(payload.serverCategories) ? payload.serverCategories : [];
+      if (!canManageServers) {
+        if (rawServers.length > 0 || rawCategories.length > 0) {
+          serversSkipped += rawServers.length;
+          pushUniqueWarning(
+            'Server & Kategorien wurden übersprungen: Ihre Benutzergruppe hat kein Recht zur Verwaltung eigener Server.'
+          );
+        }
+      } else {
+        const existingCatSet = new Set(
+          this.db.serverCategories
+            .filter((c) => c.userId === user.id)
+            .map((c) => c.name.trim().toLowerCase())
+        );
+        const addCategoryIfMissing = (rawName: string) => {
+          const clean = String(rawName ?? '')
+            .trim()
+            .replace(/\s+/g, ' ')
+            .slice(0, 48);
+          if (!clean) return;
+          const lower = clean.toLowerCase();
+          if (!existingCatSet.has(lower)) {
+            this.db.serverCategories.push({
+              id: crypto.randomUUID(),
+              userId: user.id,
+              name: clean,
+              createdAt: nowIso,
+            });
+            existingCatSet.add(lower);
+            categoriesCreated += 1;
+            dirty = true;
+          }
+        };
+
+        for (const cat of rawCategories) {
+          if (typeof cat === 'string') {
+            addCategoryIfMissing(cat);
+          }
+        }
+
+        const existingServerKeys = new Set(
+          this.db.servers
+            .filter((s) => s.userId === user.id)
+            .map((s) => `${s.ipAddress.trim().toLowerCase()}:${s.port}`)
+        );
+
+        for (const rawSrv of rawServers) {
+          if (!rawSrv || typeof rawSrv !== 'object') {
+            serversSkipped += 1;
+            continue;
+          }
+          const ip = typeof rawSrv.ipAddress === 'string' ? rawSrv.ipAddress.trim() : '';
+          if (!ip || net.isIP(ip) === 0) {
+            serversSkipped += 1;
+            pushUniqueWarning(`Server mit ungültiger IP-Adresse („${ip || 'leer'}“) wurde übersprungen.`);
+            continue;
+          }
+          const rawPort = Number(rawSrv.port);
+          const port =
+            Number.isInteger(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 22;
+          const dupKey = `${ip.toLowerCase()}:${port}`;
+          if (skipDuplicates && existingServerKeys.has(dupKey)) {
+            serversSkipped += 1;
+            continue;
+          }
+
+          let bmcIp = typeof rawSrv.bmcIpAddress === 'string' ? rawSrv.bmcIpAddress.trim() : '';
+          if (bmcIp && net.isIP(bmcIp) === 0) {
+            bmcIp = '';
+            pushUniqueWarning(`Ungültige BMC-IP bei Server ${ip} wurde beim Import ignoriert.`);
+          }
+
+          const rawSshUser =
+            typeof rawSrv.sshUser === 'string' && JUMP_SSH_USER_RE.test(rawSrv.sshUser.trim())
+              ? rawSrv.sshUser.trim()
+              : user.defaultSshUser || 'root';
+          const label =
+            typeof rawSrv.label === 'string' && rawSrv.label.trim()
+              ? rawSrv.label.trim().slice(0, 120)
+              : ip;
+          const notes = typeof rawSrv.notes === 'string' ? rawSrv.notes.trim().slice(0, 2000) : '';
+          const categories = normalizeServerCategories(rawSrv.categories);
+          for (const cat of categories) {
+            addCategoryIfMissing(cat);
+          }
+
+          const jumpHosts = normalizeJumpHosts(rawSrv.jumpHosts, {
+            strict: false,
+            defaultSshUser: rawSshUser,
+          }).map((jh) => ({
+            ipAddress: jh.ipAddress,
+            port: jh.port,
+            sshUser: jh.sshUser,
+            ...(jh.label ? { label: jh.label } : {}),
+          }));
+          const effectivePingEnabled =
+            jumpHosts.length > 0 ? false : rawSrv.pingEnabled !== false;
+          const effectiveIgnoreHostKey =
+            Boolean(rawSrv.ignoreHostKey) && allowInsecureHostKey;
+
+          this.db.servers.push({
+            id: crypto.randomUUID(),
+            userId: user.id,
+            ownerUsername: user.username,
+            label,
+            ipAddress: ip,
+            bmcIpAddress: bmcIp,
+            bmcIpAddress2: '',
+            port,
+            sshUser: rawSshUser,
+            notes,
+            categories,
+            jumpHosts,
+            pingEnabled: effectivePingEnabled,
+            ignoreHostKey: effectiveIgnoreHostKey,
+            lastOnlineAt: null,
+            sharedWithAll: false,
+            sharedWithUserIds: [],
+            createdAt: nowIso,
+          });
+          existingServerKeys.add(dupKey);
+          serversImported += 1;
+          dirty = true;
+        }
+      }
+    }
+
+    // 2. Commands
+    if (includeCommands) {
+      const rawCommands = Array.isArray(payload.commands) ? payload.commands : [];
+      const existingCmdNames = new Set(
+        this.db.commands
+          .filter((c) => c.userId === user.id)
+          .map((c) => c.name.trim().toLowerCase())
+      );
+
+      for (const rawCmd of rawCommands) {
+        if (!rawCmd || typeof rawCmd !== 'object') {
+          commandsSkipped += 1;
+          continue;
+        }
+        const kind: CommandKind =
+          rawCmd.kind === 'chain'
+            ? 'chain'
+            : rawCmd.kind === 'workflow'
+              ? 'workflow'
+              : 'single';
+        if (
+          (kind === 'single' && !canSingle) ||
+          (kind === 'chain' && !canChain) ||
+          (kind === 'workflow' && !canWorkflow)
+        ) {
+          commandsSkipped += 1;
+          pushUniqueWarning(
+            `Ein oder mehrere Befehle vom Typ „${kind}“ wurden aufgrund fehlender Gruppenrechte übersprungen.`
+          );
+          continue;
+        }
+
+        const baseName = typeof rawCmd.name === 'string' ? rawCmd.name.trim().slice(0, 120) : '';
+        if (!baseName) {
+          commandsSkipped += 1;
+          continue;
+        }
+        if (skipDuplicates && existingCmdNames.has(baseName.toLowerCase())) {
+          commandsSkipped += 1;
+          continue;
+        }
+        const effectiveName = skipDuplicates
+          ? baseName
+          : ensureUniqueLabel(baseName, existingCmdNames);
+
+        try {
+          let stopOnError = rawCmd.stopOnError !== false;
+          const normalizedSteps: CommandStep[] =
+            kind === 'chain' && Array.isArray(rawCmd.steps)
+              ? rawCmd.steps
+                  .map((s) => ({
+                    command: String(s?.command ?? '').trim(),
+                    sleepAfterSec: Math.min(
+                      600,
+                      Math.max(0, Math.floor(Number(s?.sleepAfterSec) || 0))
+                    ),
+                  }))
+                  .filter((s) => s.command.length > 0)
+              : [];
+
+          let compiledCommand = '';
+          let workflowJson = '';
+          let totalSleepSec = 0;
+
+          if (kind === 'workflow') {
+            const parsedWf = parseAndValidateWorkflow(String(rawCmd.workflowJson ?? ''));
+            if (!parsedWf.ok) {
+              throw new Error(parsedWf.error);
+            }
+            workflowJson = parsedWf.normalizedJson;
+            compiledCommand = parsedWf.summary.previewLine;
+            totalSleepSec = parsedWf.summary.totalSleepSec;
+            stopOnError = parsedWf.workflow.stopOnError !== false;
+          } else if (kind === 'chain') {
+            compiledCommand = compileCommandChain(normalizedSteps, stopOnError);
+            totalSleepSec = normalizedSteps
+              .slice(0, -1)
+              .reduce((acc, s) => acc + s.sleepAfterSec, 0);
+          } else {
+            compiledCommand = String(rawCmd.command ?? '').trim();
+            if (!compiledCommand) {
+              throw new Error('Leerer Einzelbefehl.');
+            }
+          }
+
+          const requestedTimeout = Number(rawCmd.timeoutSec) || 30;
+          const minTimeout = Math.max(5, totalSleepSec + 10);
+          const category =
+            typeof rawCmd.category === 'string' && rawCmd.category.trim()
+              ? rawCmd.category.trim().slice(0, 64)
+              : 'Allgemein';
+          const description =
+            typeof rawCmd.description === 'string' ? rawCmd.description.trim().slice(0, 500) : '';
+
+          this.db.commands.push({
+            id: crypto.randomUUID(),
+            userId: user.id,
+            name: effectiveName,
+            category,
+            kind,
+            command: compiledCommand,
+            steps: normalizedSteps,
+            workflowJson,
+            stopOnError,
+            description,
+            timeoutSec: Math.min(3600, Math.max(minTimeout, requestedTimeout)),
+            enabled: rawCmd.enabled !== false,
+            createdBy: user.username,
+            sharedWithAll: false,
+            sharedWithUserIds: [],
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          });
+          existingCmdNames.add(effectiveName.toLowerCase());
+          commandsImported += 1;
+          dirty = true;
+        } catch (err) {
+          commandsSkipped += 1;
+          pushUniqueWarning(
+            `Befehl „${baseName}“ übersprungen: ${
+              err instanceof Error ? err.message : 'Ungültige Befehlsdefinition.'
+            }`
+          );
+        }
+      }
+    }
+
+    // 3. Certificates
+    if (includeCertificates) {
+      const rawCerts = Array.isArray(payload.certificates) ? payload.certificates : [];
+      if (!canUploadCerts) {
+        if (rawCerts.length > 0) {
+          certificatesSkipped += rawCerts.length;
+          pushUniqueWarning(
+            'SSH-Zertifikate wurden übersprungen: Ihre Benutzergruppe hat kein Recht zum Hochladen von Zertifikaten.'
+          );
+        }
+      } else {
+        const existingCertNames = new Set(
+          this.db.certificates
+            .filter((c) => c.userId === user.id)
+            .map((c) => c.name.trim().toLowerCase())
+        );
+
+        for (const rawCert of rawCerts) {
+          if (!rawCert || typeof rawCert !== 'object') {
+            certificatesSkipped += 1;
+            continue;
+          }
+          const privateKeyContent =
+            typeof rawCert.privateKeyContent === 'string' ? rawCert.privateKeyContent : '';
+          const publicKeyContent =
+            typeof rawCert.publicKeyContent === 'string' ? rawCert.publicKeyContent : '';
+          const rawCertContent =
+            typeof rawCert.certContent === 'string' ? rawCert.certContent.trim() : '';
+          const baseName =
+            typeof rawCert.name === 'string' && rawCert.name.trim()
+              ? rawCert.name.trim().slice(0, 120)
+              : 'SSH-Zertifikat';
+
+          if (!privateKeyContent.trim() || !publicKeyContent.trim()) {
+            certificatesSkipped += 1;
+            pushUniqueWarning(`Zertifikat „${baseName}“ übersprungen: Schlüsselinhalt fehlt.`);
+            continue;
+          }
+
+          if (skipDuplicates && existingCertNames.has(baseName.toLowerCase())) {
+            certificatesSkipped += 1;
+            continue;
+          }
+          const effectiveName = skipDuplicates
+            ? baseName
+            : ensureUniqueLabel(baseName, existingCertNames);
+
+          let effectiveCertContent = rawCertContent;
+          let effectiveCertFileName =
+            typeof rawCert.certFileName === 'string' && rawCert.certFileName.trim()
+              ? rawCert.certFileName.trim().slice(0, 120)
+              : 'zertifikat-cert.pub';
+          if (effectiveCertContent && !canUploadSignedCert) {
+            effectiveCertContent = '';
+            effectiveCertFileName = '';
+            pushUniqueWarning(
+              `Bei „${effectiveName}“ wurde die signierte *-cert.pub gemäß Gruppenrecht entfernt (nur Schlüsselpaar importiert).`
+            );
+          }
+
+          let metadata: ParsedCertMetadata;
+          try {
+            metadata = validateAndParseCertificateBundle(
+              privateKeyContent,
+              publicKeyContent,
+              effectiveCertContent || undefined
+            );
+          } catch (err) {
+            certificatesSkipped += 1;
+            pushUniqueWarning(
+              `Zertifikat „${baseName}“ übersprungen: ${
+                err instanceof Error ? err.message : 'Ungültiges SSH-Schlüsselpaket.'
+              }`
+            );
+            continue;
+          }
+
+          if (requireCertPassphrase && !metadata.privateKeyEncrypted) {
+            certificatesSkipped += 1;
+            pushUniqueWarning(
+              `Zertifikat „${baseName}“ übersprungen: Ihre Benutzergruppe erfordert passwortgeschützte private Schlüssel.`
+            );
+            continue;
+          }
+
+          let effectivePassphrase: string | undefined;
+          if (typeof rawCert.passphrase === 'string' && rawCert.passphrase.length > 0) {
+            if (canStoreCertPassphrase) {
+              effectivePassphrase = rawCert.passphrase;
+            } else {
+              pushUniqueWarning(
+                `Gespeicherte Passphrase für „${effectiveName}“ wurde gemäß Gruppenrecht nicht übernommen.`
+              );
+            }
+          }
+
+          this.db.certificates.push({
+            id: crypto.randomUUID(),
+            userId: user.id,
+            ownerUsername: user.username,
+            name: effectiveName,
+            privateKeyFileName:
+              typeof rawCert.privateKeyFileName === 'string' && rawCert.privateKeyFileName.trim()
+                ? rawCert.privateKeyFileName.trim().slice(0, 120)
+                : 'zertifikat',
+            publicKeyFileName:
+              typeof rawCert.publicKeyFileName === 'string' && rawCert.publicKeyFileName.trim()
+                ? rawCert.publicKeyFileName.trim().slice(0, 120)
+                : 'zertifikat.pub',
+            certFileName: effectiveCertContent ? effectiveCertFileName : '',
+            privateKeyEncrypted: encryptSecret(privateKeyContent),
+            ...(effectivePassphrase
+              ? { passphraseEncrypted: encryptSecret(effectivePassphrase) }
+              : {}),
+            publicKeyContent: publicKeyContent.trim() + '\n',
+            certContent: effectiveCertContent ? effectiveCertContent + '\n' : '',
+            metadata,
+            autoRenew: null,
+            sharedWithAll: false,
+            sharedWithUserIds: [],
+            uploadedAt: nowIso,
+          });
+          existingCertNames.add(effectiveName.toLowerCase());
+          certificatesImported += 1;
+          dirty = true;
+        }
+      }
+    }
+
+    if (dirty) {
+      this.save();
+    }
+
+    return {
+      exportedAt: payload.exportedAt || nowIso,
+      sourceEngine: payload.sourceEngine || 'node',
+      serversImported,
+      serversSkipped,
+      categoriesCreated,
+      commandsImported,
+      commandsSkipped,
+      certificatesImported,
+      certificatesSkipped,
+      warnings,
     };
   }
 }

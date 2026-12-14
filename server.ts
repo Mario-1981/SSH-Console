@@ -89,7 +89,9 @@ import { attachSshShellWebSocket, issueShellTicket } from './server/sshShell.ts'
 import { backgroundJobs } from './server/backgroundJobs.ts';
 import {
   decryptConfigBackup,
+  decryptUserExport,
   encryptConfigBackup,
+  encryptUserExport,
   MAX_BACKUP_FILE_BYTES,
 } from './server/configBackup.ts';
 import { parseServerImportText } from './src/serverCsvImport.ts';
@@ -555,8 +557,9 @@ async function startServer() {
     }
     next();
   });
-  // Allow larger JSON payloads strictly for first-run encrypted backup restore
+  // Allow larger JSON payloads strictly for encrypted backup/user-export restore routes
   app.use('/api/setup/restore', express.json({ limit: '26mb' }));
+  app.use('/api/account/import', express.json({ limit: '26mb' }));
   app.use(express.json({ limit: '2mb' }));
 
   // Same-origin / custom-header check for cookie-authenticated API mutations
@@ -5285,6 +5288,129 @@ async function startServer() {
             err instanceof Error
               ? err.message
               : 'Konfigurationsexport fehlgeschlagen.',
+        });
+      }
+    }
+  );
+
+  // User: Password-Protected Encrypted Personal Data Export (strictly own servers, commands & certificates; user-agnostic)
+  app.post(
+    '/api/account/export',
+    requireAuth,
+    requireSecurityCompliant,
+    (req: AuthedRequest, res: Response) => {
+      const {
+        password,
+        includeServers = true,
+        includeCommands = true,
+        includeCertificates = true,
+      } = req.body ?? {};
+
+      const incServers = includeServers !== false;
+      const incCommands = includeCommands !== false;
+      const incCertificates = includeCertificates !== false;
+
+      if (!incServers && !incCommands && !incCertificates) {
+        res.status(400).json({
+          error:
+            'Bitte wählen Sie mindestens einen Bereich für den Export aus (Server, Befehle oder Zertifikate).',
+        });
+        return;
+      }
+
+      const passwordErr = validatePasswordComplexity(password);
+      if (passwordErr) {
+        res.status(400).json({ error: passwordErr });
+        return;
+      }
+
+      try {
+        const portable = store.exportUserPortableData(req.user!.id, {
+          includeServers: incServers,
+          includeCommands: incCommands,
+          includeCertificates: incCertificates,
+        });
+        const envelope = encryptUserExport(portable, password);
+        const dateStamp = new Date().toISOString().slice(0, 10);
+        const fileName = `ssh-console-user-export-${dateStamp}.sshuserbackup`;
+        res.setHeader('Content-Type', 'application/octet-stream');
+        res.setHeader('Content-Disposition', `attachment; filename="${fileName}"`);
+        res.setHeader('X-Backup-Filename', fileName);
+        res.setHeader(
+          'X-Export-Counts',
+          JSON.stringify({
+            servers: portable.servers.length,
+            commands: portable.commands.length,
+            certificates: portable.certificates.length,
+          })
+        );
+        res.setHeader('Cache-Control', 'no-store');
+        res.send(JSON.stringify(envelope, null, 2));
+      } catch (err) {
+        res.status(500).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Benutzer-Export fehlgeschlagen.',
+        });
+      }
+    }
+  );
+
+  // User: Import Password-Protected Personal Data Archive (user-agnostic; works for any user with the password)
+  app.post(
+    '/api/account/import',
+    requireAuth,
+    requireSecurityCompliant,
+    (req: AuthedRequest, res: Response) => {
+      const {
+        backupContent,
+        password,
+        includeServers = true,
+        includeCommands = true,
+        includeCertificates = true,
+        skipDuplicates = true,
+      } = req.body ?? {};
+
+      if (typeof backupContent !== 'string' || !backupContent.trim()) {
+        res.status(400).json({ error: 'Bitte wählen Sie eine verschlüsselte Benutzer-Exportdatei aus.' });
+        return;
+      }
+      if (Buffer.byteLength(backupContent, 'utf8') > MAX_BACKUP_FILE_BYTES) {
+        res.status(413).json({ error: 'Die Export-Datei überschreitet das Limit von 25 MB.' });
+        return;
+      }
+      if (typeof password !== 'string' || !password) {
+        res.status(400).json({ error: 'Bitte geben Sie das Export-Passwort ein.' });
+        return;
+      }
+
+      const incServers = includeServers !== false;
+      const incCommands = includeCommands !== false;
+      const incCertificates = includeCertificates !== false;
+      if (!incServers && !incCommands && !incCertificates) {
+        res.status(400).json({
+          error:
+            'Bitte wählen Sie mindestens einen Bereich für den Import aus (Server, Befehle oder Zertifikate).',
+        });
+        return;
+      }
+
+      try {
+        const { payload } = decryptUserExport(backupContent, password);
+        const summary = store.importUserPortableData(req.user!, payload, {
+          includeServers: incServers,
+          includeCommands: incCommands,
+          includeCertificates: incCertificates,
+          skipDuplicates: skipDuplicates !== false,
+        });
+        res.status(200).json({ imported: summary });
+      } catch (err) {
+        res.status(400).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Import der Benutzerdaten fehlgeschlagen.',
         });
       }
     }

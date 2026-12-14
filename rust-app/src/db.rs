@@ -6699,5 +6699,335 @@ impl Database {
             }
         }
     }
+
+    /// Exports strictly the calling user's OWN resources (servers & categories, commands, certificates)
+    /// into a user-agnostic JSON payload (never exports resources shared with them by others).
+    pub fn export_user_portable_data(
+        &self,
+        vault: &Vault,
+        user_id: &str,
+        include_servers: bool,
+        include_commands: bool,
+        include_certificates: bool,
+    ) -> Result<(String, serde_json::Value, (usize, usize, usize)), String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let now_iso = Utc::now().to_rfc3339();
+
+        let mut categories_out: Vec<String> = Vec::new();
+        let mut servers_out: Vec<serde_json::Value> = Vec::new();
+        if include_servers {
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT name FROM user_server_categories WHERE user_id = ?1 ORDER BY LOWER(name) ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![user_id], |r| r.get::<_, String>(0))
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    let name = row.map_err(|e| e.to_string())?.trim().to_string();
+                    if !name.is_empty() {
+                        categories_out.push(name);
+                    }
+                }
+            }
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT label, ip_address, bmc_ip_address, port, ssh_user, notes,
+                                ping_enabled, ignore_host_key, categories_json, jump_hosts_json
+                         FROM user_servers
+                         WHERE user_id = ?1
+                         ORDER BY created_at ASC",
+                    )
+                    .map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![user_id], |r| {
+                        let cats_json: String = r.get(8)?;
+                        let cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
+                        let jh_json: String = r.get(9)?;
+                        let jh_raw: Vec<JumpHost> = serde_json::from_str(&jh_json).unwrap_or_default();
+                        let clean_jh: Vec<serde_json::Value> = jh_raw
+                            .into_iter()
+                            .map(|h| {
+                                let mut obj = serde_json::json!({
+                                    "ipAddress": h.ip_address,
+                                    "port": h.port,
+                                    "sshUser": h.ssh_user,
+                                });
+                                if let Some(lbl) = h.label.filter(|s| !s.trim().is_empty()) {
+                                    obj["label"] = serde_json::Value::String(lbl);
+                                }
+                                obj
+                            })
+                            .collect();
+                        let ping_enabled = if !clean_jh.is_empty() {
+                            false
+                        } else {
+                            r.get::<_, i64>(6)? != 0
+                        };
+                        Ok(serde_json::json!({
+                            "label": r.get::<_, String>(0)?,
+                            "ipAddress": r.get::<_, String>(1)?,
+                            "bmcIpAddress": r.get::<_, String>(2)?,
+                            "port": r.get::<_, i64>(3)?,
+                            "sshUser": r.get::<_, String>(4)?,
+                            "notes": r.get::<_, String>(5)?,
+                            "categories": cats,
+                            "jumpHosts": clean_jh,
+                            "pingEnabled": ping_enabled,
+                            "ignoreHostKey": r.get::<_, i64>(7)? != 0,
+                        }))
+                    })
+                    .map_err(|e| e.to_string())?;
+                for row in rows {
+                    servers_out.push(row.map_err(|e| e.to_string())?);
+                }
+            }
+        }
+
+        let mut commands_out: Vec<serde_json::Value> = Vec::new();
+        if include_commands {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, category, kind, command, steps_json, workflow_json, stop_on_error,
+                            description, timeout_sec, enabled
+                     FROM ssh_commands
+                     WHERE user_id = ?1
+                     ORDER BY created_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id], |r| {
+                    let steps_json: String = r.get(4)?;
+                    let steps: Vec<CommandStep> =
+                        serde_json::from_str(&steps_json).unwrap_or_default();
+                    let wf_json: String = r.get(5)?;
+                    let mut obj = serde_json::json!({
+                        "name": r.get::<_, String>(0)?,
+                        "category": r.get::<_, String>(1)?,
+                        "kind": r.get::<_, String>(2)?,
+                        "command": r.get::<_, String>(3)?,
+                        "steps": steps,
+                        "stopOnError": r.get::<_, i64>(6)? != 0,
+                        "description": r.get::<_, String>(7)?,
+                        "timeoutSec": r.get::<_, i64>(8)?,
+                        "enabled": r.get::<_, i64>(9)? != 0,
+                    });
+                    if !wf_json.trim().is_empty() {
+                        obj["workflowJson"] = serde_json::Value::String(wf_json);
+                    }
+                    Ok(obj)
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                commands_out.push(row.map_err(|e| e.to_string())?);
+            }
+        }
+
+        let mut certs_out: Vec<serde_json::Value> = Vec::new();
+        if include_certificates {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT name, private_key_file, public_key_file, cert_file,
+                            private_key_enc, private_key_nonce, passphrase_enc, passphrase_nonce,
+                            public_key, certificate
+                     FROM user_certificates
+                     WHERE user_id = ?1
+                     ORDER BY uploaded_at ASC",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![user_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Vec<u8>>(4)?,
+                        r.get::<_, Vec<u8>>(5)?,
+                        r.get::<_, Option<Vec<u8>>>(6)?,
+                        r.get::<_, Option<Vec<u8>>>(7)?,
+                        r.get::<_, String>(8)?,
+                        r.get::<_, String>(9)?,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            for row in rows {
+                let (
+                    name,
+                    private_key_file,
+                    public_key_file,
+                    cert_file,
+                    pk_enc,
+                    pk_nonce,
+                    pp_enc,
+                    pp_nonce,
+                    public_key,
+                    certificate,
+                ) = row.map_err(|e| e.to_string())?;
+                let pk_bytes = vault.decrypt(&pk_enc, &pk_nonce)?;
+                let private_key_content = String::from_utf8(pk_bytes.to_vec())
+                    .map_err(|_| "Privater SSH-Schlüssel enthält ungültiges UTF-8.".to_string())?;
+                let passphrase: Option<String> = match (pp_enc, pp_nonce) {
+                    (Some(enc), Some(nonce)) => vault
+                        .decrypt(&enc, &nonce)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b.to_vec()).ok()),
+                    _ => None,
+                };
+                let effective_cert_file = if certificate.trim().is_empty() {
+                    String::new()
+                } else if cert_file.trim().is_empty() {
+                    "zertifikat-cert.pub".to_string()
+                } else {
+                    cert_file
+                };
+                certs_out.push(serde_json::json!({
+                    "name": name,
+                    "privateKeyFileName": if private_key_file.trim().is_empty() { "zertifikat" } else { private_key_file.as_str() },
+                    "publicKeyFileName": if public_key_file.trim().is_empty() { "zertifikat.pub" } else { public_key_file.as_str() },
+                    "certFileName": effective_cert_file,
+                    "privateKeyContent": private_key_content,
+                    "publicKeyContent": public_key,
+                    "certContent": certificate,
+                    "passphrase": passphrase,
+                }));
+            }
+        }
+
+        let counts = (servers_out.len(), commands_out.len(), certs_out.len());
+        let payload = serde_json::json!({
+            "schemaVersion": 1,
+            "exportedAt": now_iso,
+            "sourceEngine": "rust",
+            "serverCategories": categories_out,
+            "servers": servers_out,
+            "commands": commands_out,
+            "certificates": certs_out,
+        });
+        Ok((now_iso, payload, counts))
+    }
+
+    pub fn list_own_server_keys(&self, user_id: &str) -> Result<HashSet<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT ip_address, port FROM user_servers WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                let ip: String = r.get(0)?;
+                let port: i64 = r.get(1)?;
+                Ok(format!("{}:{}", ip.trim().to_ascii_lowercase(), port))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_own_category_names_lower(&self, user_id: &str) -> Result<HashSet<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT name FROM user_server_categories WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(r.get::<_, String>(0)?.trim().to_lowercase())
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_own_command_names_lower(&self, user_id: &str) -> Result<HashSet<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT name FROM ssh_commands WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(r.get::<_, String>(0)?.trim().to_lowercase())
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    pub fn list_own_certificate_names_lower(&self, user_id: &str) -> Result<HashSet<String>, String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT name FROM user_certificates WHERE user_id = ?1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![user_id], |r| {
+                Ok(r.get::<_, String>(0)?.trim().to_lowercase())
+            })
+            .map_err(|e| e.to_string())?;
+        let mut out = HashSet::new();
+        for row in rows {
+            out.insert(row.map_err(|e| e.to_string())?);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn insert_imported_user_certificate(
+        &self,
+        user_id: &str,
+        owner_username: &str,
+        name: &str,
+        priv_file: &str,
+        pub_file: &str,
+        cert_file: &str,
+        priv_enc: &[u8],
+        priv_nonce: &[u8],
+        passphrase_enc: Option<&[u8]>,
+        passphrase_nonce: Option<&[u8]>,
+        pub_key: &str,
+        cert: &str,
+        inspection: &CertInspection,
+    ) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        let id = Uuid::new_v4().to_string();
+        let now = Utc::now().to_rfc3339();
+        let inspection_json = serde_json::to_string(inspection).map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO user_certificates
+                (id, user_id, owner_username, name, private_key_file, public_key_file, cert_file,
+                 private_key_enc, private_key_nonce, passphrase_enc, passphrase_nonce,
+                 public_key, certificate, inspection_json, auto_renew_json,
+                 shared_with_all, shared_with_user_ids, uploaded_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, 0, '[]', ?15)",
+            params![
+                id,
+                user_id,
+                owner_username,
+                name,
+                priv_file,
+                pub_file,
+                cert_file,
+                priv_enc,
+                priv_nonce,
+                passphrase_enc,
+                passphrase_nonce,
+                pub_key,
+                cert,
+                inspection_json,
+                now,
+            ],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
 }
 

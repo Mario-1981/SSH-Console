@@ -5,17 +5,27 @@ import { useI18n } from '../i18n';
 import { AccountSecurityPanel } from './AccountSecurityPanel';
 import { ApiKeyCurlPanel } from './ApiKeyCurlPanel';
 import { PasswordStrengthHint } from './PasswordStrengthHint';
+import { UserDataBackupPanel } from './UserDataBackupPanel';
 import { getPasswordComplexityError } from '../passwordPolicy';
-import type { AppSettings, User } from '../types';
+import type { AppSettings, User, UserExportCounts } from '../types';
 
 interface AccountViewProps {
   user: User;
   settings: AppSettings;
+  ownCounts: UserExportCounts;
   onUserUpdated: (user: User) => void;
   onUpdateSettings?: (settings: AppSettings) => void;
+  onDataImported?: () => Promise<void> | void;
 }
 
-export function AccountView({ user, settings, onUserUpdated, onUpdateSettings }: AccountViewProps) {
+export function AccountView({
+  user,
+  settings,
+  ownCounts,
+  onUserUpdated,
+  onUpdateSettings,
+  onDataImported,
+}: AccountViewProps) {
   const { tr, formatDateTime } = useI18n();
   const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
@@ -248,6 +258,13 @@ export function AccountView({ user, settings, onUserUpdated, onUpdateSettings }:
           </div>
         </form>
       )}
+
+      {/* Encrypted Personal Export & Import (user-agnostic, own resources only) */}
+      <UserDataBackupPanel
+        user={user}
+        ownCounts={ownCounts}
+        onDataImported={onDataImported}
+      />
 
       {/* Personal API Keys & curl Upload */}
       {user.role === 'admin' || user.permissions?.useApi !== false ? (

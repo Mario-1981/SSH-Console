@@ -7158,6 +7158,739 @@ async fn api_admin_export_config(
     Ok((StatusCode::OK, resp_headers, body_bytes).into_response())
 }
 
+async fn api_account_export(
+    State(state): State<SharedState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(req): Json<backup::ExportUserDataRequest>,
+) -> Result<Response, ApiError> {
+    let (user, _) = current_compliant_user(&state, &jar, &headers)?;
+    if !req.include_servers && !req.include_commands && !req.include_certificates {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Bitte wählen Sie mindestens einen Bereich für den Export aus (Server, Befehle oder Zertifikate).",
+        ));
+    }
+    auth::validate_password_complexity(&req.password)
+        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let st = Arc::clone(&state);
+    let user_id = user.id.clone();
+    let password = req.password;
+    let inc_servers = req.include_servers;
+    let inc_commands = req.include_commands;
+    let inc_certs = req.include_certificates;
+
+    let (filename, body_bytes, counts_header) = tokio::task::spawn_blocking(
+        move || -> Result<(String, Vec<u8>, String), String> {
+            let (exported_at, payload, (srv_c, cmd_c, cert_c)) = st.db.export_user_portable_data(
+                &st.vault,
+                &user_id,
+                inc_servers,
+                inc_commands,
+                inc_certs,
+            )?;
+            let envelope = backup::encrypt_user_export(&payload, &exported_at, &password)?;
+            let json_bytes = serde_json::to_vec_pretty(&envelope)
+                .map_err(|e| format!("Export-Archiv konnte nicht serialisiert werden: {e}"))?;
+            let stamp = Utc::now().format("%Y-%m-%d").to_string();
+            let filename = format!("ssh-console-user-export-{stamp}.sshuserbackup");
+            let counts_json = serde_json::json!({
+                "servers": srv_c,
+                "commands": cmd_c,
+                "certificates": cert_c,
+            })
+            .to_string();
+            Ok((filename, json_bytes, counts_json))
+        },
+    )
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Task-Fehler: {e}")))?
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    let disposition = format!("attachment; filename=\"{filename}\"");
+    let mut resp_headers = HeaderMap::new();
+    resp_headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/octet-stream"),
+    );
+    resp_headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("no-store"),
+    );
+    if let Ok(val) = HeaderValue::from_str(&disposition) {
+        resp_headers.insert(header::CONTENT_DISPOSITION, val);
+    }
+    if let Ok(val) = HeaderValue::from_str(&filename) {
+        resp_headers.insert(
+            header::HeaderName::from_static("x-backup-filename"),
+            val,
+        );
+    }
+    if let Ok(val) = HeaderValue::from_str(&counts_header) {
+        resp_headers.insert(
+            header::HeaderName::from_static("x-export-counts"),
+            val,
+        );
+    }
+
+    Ok((StatusCode::OK, resp_headers, body_bytes).into_response())
+}
+
+fn ensure_unique_import_name(base: &str, existing: &std::collections::HashSet<String>) -> String {
+    let clean = base.trim();
+    let base_name = if clean.is_empty() { "Import" } else { clean };
+    if !existing.contains(&base_name.to_lowercase()) {
+        return base_name.to_string();
+    }
+    for i in 1..=500usize {
+        let candidate = if i == 1 {
+            format!("{base_name} (Import)")
+        } else {
+            format!("{base_name} (Import {i})")
+        };
+        if !existing.contains(&candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
+    format!(
+        "{base_name} ({})",
+        &Uuid::new_v4().to_string()[..6]
+    )
+}
+
+async fn api_account_import(
+    State(state): State<SharedState>,
+    jar: CookieJar,
+    headers: HeaderMap,
+    Json(req): Json<backup::ImportUserDataRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let (user, _) = current_compliant_user(&state, &jar, &headers)?;
+    if req.backup_content.trim().is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Bitte wählen Sie eine verschlüsselte Benutzer-Exportdatei aus.",
+        ));
+    }
+    if req.backup_content.len() > backup::MAX_BACKUP_FILE_BYTES {
+        return Err(err_resp(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Die Export-Datei überschreitet das Limit von 25 MB.",
+        ));
+    }
+    if req.password.is_empty() {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Bitte geben Sie das Export-Passwort ein.",
+        ));
+    }
+    if !req.include_servers && !req.include_commands && !req.include_certificates {
+        return Err(err_resp(
+            StatusCode::BAD_REQUEST,
+            "Bitte wählen Sie mindestens einen Bereich für den Import aus (Server, Befehle oder Zertifikate).",
+        ));
+    }
+
+    let raw_backup = req.backup_content;
+    let password = req.password;
+    let (_envelope, payload) = tokio::task::spawn_blocking(move || {
+        backup::decrypt_user_export(&raw_backup, &password)
+    })
+    .await
+    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Task-Fehler: {e}")))?
+    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+
+    let is_admin = user.role == "admin";
+    let perms = &user.permissions;
+    let can_manage_servers = is_admin || perms.manage_own_servers;
+    let can_single = is_admin || perms.create_single_commands;
+    let can_chain = is_admin || perms.create_chain_commands;
+    let can_workflow = is_admin || perms.create_workflow_commands;
+    let can_upload_certs = is_admin || perms.upload_certificates;
+    let can_upload_signed_cert = is_admin || perms.upload_signed_cert;
+    let require_cert_passphrase = !is_admin && perms.require_certificate_passphrase;
+    let can_store_cert_passphrase = is_admin || perms.store_certificate_passphrase;
+    let allow_insecure_host_key = state.db.get_auth_policy().allow_insecure_host_key;
+    let skip_duplicates = req.skip_duplicates;
+
+    let mut servers_imported = 0usize;
+    let mut servers_skipped = 0usize;
+    let mut categories_created = 0usize;
+    let mut commands_imported = 0usize;
+    let mut commands_skipped = 0usize;
+    let mut certificates_imported = 0usize;
+    let mut certificates_skipped = 0usize;
+    let mut warnings: Vec<String> = Vec::new();
+    let mut push_warning = |msg: String| {
+        if warnings.len() < 30 && !warnings.contains(&msg) {
+            warnings.push(msg);
+        }
+    };
+
+    // 1. Servers & Categories
+    if req.include_servers {
+        let raw_servers = payload
+            .get("servers")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let raw_categories = payload
+            .get("serverCategories")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !can_manage_servers {
+            if !raw_servers.is_empty() || !raw_categories.is_empty() {
+                servers_skipped += raw_servers.len();
+                push_warning(
+                    "Server & Kategorien wurden übersprungen: Ihre Benutzergruppe hat kein Recht zur Verwaltung eigener Server."
+                        .to_string(),
+                );
+            }
+        } else {
+            let mut existing_cats = state
+                .db
+                .list_own_category_names_lower(&user.id)
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+            for cat_val in &raw_categories {
+                if let Some(cat_str) = cat_val.as_str() {
+                    let clean: String = cat_str.trim().chars().take(48).collect();
+                    if !clean.is_empty() && !existing_cats.contains(&clean.to_lowercase()) {
+                        if state.db.create_server_category(&user.id, &clean).is_ok() {
+                            existing_cats.insert(clean.to_lowercase());
+                            categories_created += 1;
+                        }
+                    }
+                }
+            }
+
+            let mut existing_server_keys = state
+                .db
+                .list_own_server_keys(&user.id)
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            for srv in &raw_servers {
+                let raw_ip = srv.get("ipAddress").and_then(|v| v.as_str()).unwrap_or("");
+                let ip = match ssh::validate_ip(raw_ip) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        servers_skipped += 1;
+                        push_warning(format!(
+                            "Server mit ungültiger IP-Adresse („{}“) wurde übersprungen.",
+                            if raw_ip.trim().is_empty() { "leer" } else { raw_ip.trim() }
+                        ));
+                        continue;
+                    }
+                };
+                let port_i64 = srv.get("port").and_then(|v| v.as_i64()).unwrap_or(22);
+                let port: u16 = if (1..=65535).contains(&port_i64) {
+                    port_i64 as u16
+                } else {
+                    22
+                };
+                let dup_key = format!("{}:{}", ip.to_ascii_lowercase(), port);
+                if skip_duplicates && existing_server_keys.contains(&dup_key) {
+                    servers_skipped += 1;
+                    continue;
+                }
+
+                let raw_bmc = srv
+                    .get("bmcIpAddress")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let bmc_ip = if raw_bmc.is_empty() {
+                    String::new()
+                } else {
+                    match ssh::validate_ip(raw_bmc) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            push_warning(format!(
+                                "Ungültige BMC-IP bei Server {ip} wurde beim Import ignoriert."
+                            ));
+                            String::new()
+                        }
+                    }
+                };
+
+                let fallback_user = ssh::validate_ssh_user(&user.default_ssh_user)
+                    .unwrap_or_else(|_| "root".to_string());
+                let ssh_user = srv
+                    .get("sshUser")
+                    .and_then(|v| v.as_str())
+                    .and_then(|u| ssh::validate_ssh_user(u).ok())
+                    .unwrap_or_else(|| fallback_user.clone());
+
+                let label: String = srv
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&ip)
+                    .chars()
+                    .take(120)
+                    .collect();
+                let notes: String = srv
+                    .get("notes")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .chars()
+                    .take(2000)
+                    .collect();
+                let categories: Vec<String> = srv
+                    .get("categories")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                            .filter(|s| !s.is_empty())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for cat in &categories {
+                    let clean: String = cat.chars().take(48).collect();
+                    if !clean.is_empty() && !existing_cats.contains(&clean.to_lowercase()) {
+                        existing_cats.insert(clean.to_lowercase());
+                        categories_created += 1;
+                    }
+                }
+
+                let raw_jh: Vec<JumpHost> = srv
+                    .get("jumpHosts")
+                    .and_then(|v| serde_json::from_value::<Vec<JumpHost>>(v.clone()).ok())
+                    .unwrap_or_default();
+                let mut valid_jh: Vec<JumpHost> = Vec::new();
+                for hop in raw_jh.into_iter().take(ssh::MAX_JUMP_HOSTS) {
+                    if let Ok(mut validated) = ssh::validate_jump_hosts(&[hop], &ssh_user) {
+                        if let Some(mut clean_hop) = validated.pop() {
+                            clean_hop.server_id = None;
+                            valid_jh.push(clean_hop);
+                        }
+                    }
+                }
+                let ping_enabled = if !valid_jh.is_empty() {
+                    false
+                } else {
+                    srv.get("pingEnabled")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(true)
+                };
+                let ignore_host_key = srv
+                    .get("ignoreHostKey")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                    && allow_insecure_host_key;
+
+                match state.db.create_server(
+                    &user.id,
+                    &user.username,
+                    &label,
+                    &ip,
+                    &bmc_ip,
+                    "",
+                    port,
+                    &ssh_user,
+                    &notes,
+                    ping_enabled,
+                    ignore_host_key,
+                    &categories,
+                    &valid_jh,
+                    false,
+                    &[],
+                ) {
+                    Ok(_) => {
+                        existing_server_keys.insert(dup_key);
+                        servers_imported += 1;
+                    }
+                    Err(e) => {
+                        servers_skipped += 1;
+                        push_warning(format!("Server {ip} übersprungen: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Commands
+    if req.include_commands {
+        let raw_commands = payload
+            .get("commands")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut existing_cmd_names = state
+            .db
+            .list_own_command_names_lower(&user.id)
+            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+        for cmd in &raw_commands {
+            let kind = match cmd.get("kind").and_then(|v| v.as_str()) {
+                Some("chain") => "chain",
+                Some("workflow") => "workflow",
+                _ => "single",
+            };
+            if (kind == "single" && !can_single)
+                || (kind == "chain" && !can_chain)
+                || (kind == "workflow" && !can_workflow)
+            {
+                commands_skipped += 1;
+                push_warning(format!(
+                    "Ein oder mehrere Befehle vom Typ „{kind}“ wurden aufgrund fehlender Gruppenrechte übersprungen."
+                ));
+                continue;
+            }
+
+            let base_name: String = cmd
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(120)
+                .collect();
+            if base_name.is_empty() {
+                commands_skipped += 1;
+                continue;
+            }
+            if skip_duplicates && existing_cmd_names.contains(&base_name.to_lowercase()) {
+                commands_skipped += 1;
+                continue;
+            }
+            let effective_name = if skip_duplicates {
+                base_name.clone()
+            } else {
+                ensure_unique_import_name(&base_name, &existing_cmd_names)
+            };
+
+            let category: String = cmd
+                .get("category")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("Allgemein")
+                .chars()
+                .take(64)
+                .collect();
+            let description: String = cmd
+                .get("description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(500)
+                .collect();
+            let mut stop_on_error = cmd
+                .get("stopOnError")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(true);
+            let enabled = cmd.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
+            let requested_timeout = cmd
+                .get("timeoutSec")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(30);
+
+            let (compiled_cmd, clean_steps, workflow_json, total_sleep_sec) = if kind == "workflow" {
+                let raw_wf = cmd
+                    .get("workflowJson")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match workflow::parse_and_validate_workflow(raw_wf) {
+                    Ok(validated) => {
+                        stop_on_error = validated.summary.stop_on_error;
+                        (
+                            validated.summary.preview_line,
+                            Vec::new(),
+                            validated.normalized_json,
+                            validated.summary.total_sleep_sec,
+                        )
+                    }
+                    Err(e) => {
+                        commands_skipped += 1;
+                        push_warning(format!("Befehl „{base_name}“ übersprungen: {e}"));
+                        continue;
+                    }
+                }
+            } else if kind == "chain" {
+                let raw_steps: Vec<CommandStep> = cmd
+                    .get("steps")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                match ssh::compile_command_chain(&raw_steps, stop_on_error) {
+                    Ok((compiled, cleaned, sleep_sec)) => {
+                        (compiled, cleaned, String::new(), sleep_sec)
+                    }
+                    Err(e) => {
+                        commands_skipped += 1;
+                        push_warning(format!("Befehl „{base_name}“ übersprungen: {e}"));
+                        continue;
+                    }
+                }
+            } else {
+                let single_cmd = cmd
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if single_cmd.is_empty() {
+                    commands_skipped += 1;
+                    push_warning(format!(
+                        "Befehl „{base_name}“ übersprungen: Leerer Einzelbefehl."
+                    ));
+                    continue;
+                }
+                (single_cmd, Vec::new(), String::new(), 0)
+            };
+
+            let min_timeout = 5u64.max(total_sleep_sec.saturating_add(10));
+            let effective_timeout = requested_timeout.max(min_timeout).min(3600);
+
+            match state.db.create_command(
+                &user.id,
+                &effective_name,
+                &category,
+                kind,
+                &compiled_cmd,
+                &clean_steps,
+                &workflow_json,
+                stop_on_error,
+                &description,
+                effective_timeout,
+                enabled,
+                &user.username,
+                false,
+                &[],
+            ) {
+                Ok(_) => {
+                    existing_cmd_names.insert(effective_name.to_lowercase());
+                    commands_imported += 1;
+                }
+                Err(e) => {
+                    commands_skipped += 1;
+                    push_warning(format!("Befehl „{base_name}“ übersprungen: {e}"));
+                }
+            }
+        }
+    }
+
+    // 3. Certificates
+    if req.include_certificates {
+        let raw_certs = payload
+            .get("certificates")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        if !can_upload_certs {
+            if !raw_certs.is_empty() {
+                certificates_skipped += raw_certs.len();
+                push_warning(
+                    "SSH-Zertifikate wurden übersprungen: Ihre Benutzergruppe hat kein Recht zum Hochladen von Zertifikaten."
+                        .to_string(),
+                );
+            }
+        } else {
+            let mut existing_cert_names = state
+                .db
+                .list_own_certificate_names_lower(&user.id)
+                .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            for cert in &raw_certs {
+                let pk_plain = cert
+                    .get("privateKeyContent")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let pub_plain = cert
+                    .get("publicKeyContent")
+                    .or_else(|| cert.get("publicKey"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let raw_cert_content = cert
+                    .get("certContent")
+                    .or_else(|| cert.get("certificate"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let base_name: String = cert
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("SSH-Zertifikat")
+                    .chars()
+                    .take(120)
+                    .collect();
+
+                if pk_plain.trim().is_empty() || pub_plain.trim().is_empty() {
+                    certificates_skipped += 1;
+                    push_warning(format!(
+                        "Zertifikat „{base_name}“ übersprungen: Schlüsselinhalt fehlt."
+                    ));
+                    continue;
+                }
+
+                if skip_duplicates && existing_cert_names.contains(&base_name.to_lowercase()) {
+                    certificates_skipped += 1;
+                    continue;
+                }
+                let effective_name = if skip_duplicates {
+                    base_name.clone()
+                } else {
+                    ensure_unique_import_name(&base_name, &existing_cert_names)
+                };
+
+                let mut effective_cert_content = raw_cert_content.to_string();
+                let mut effective_cert_file: String = cert
+                    .get("certFileName")
+                    .or_else(|| cert.get("certFile"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("zertifikat-cert.pub")
+                    .chars()
+                    .take(120)
+                    .collect();
+                if !effective_cert_content.is_empty() && !can_upload_signed_cert {
+                    effective_cert_content.clear();
+                    effective_cert_file.clear();
+                    push_warning(format!(
+                        "Bei „{effective_name}“ wurde die signierte *-cert.pub gemäß Gruppenrecht entfernt (nur Schlüsselpaar importiert)."
+                    ));
+                }
+
+                let cert_opt = if effective_cert_content.is_empty() {
+                    None
+                } else {
+                    Some(effective_cert_content.as_str())
+                };
+                let inspection = match ssh::inspect_certificate_bundle(pk_plain, pub_plain, cert_opt).await {
+                    Ok(meta) => meta,
+                    Err(e) => {
+                        certificates_skipped += 1;
+                        push_warning(format!("Zertifikat „{base_name}“ übersprungen: {e}"));
+                        continue;
+                    }
+                };
+
+                if require_cert_passphrase && !inspection.private_key_encrypted {
+                    certificates_skipped += 1;
+                    push_warning(format!(
+                        "Zertifikat „{base_name}“ übersprungen: Ihre Benutzergruppe erfordert passwortgeschützte private Schlüssel."
+                    ));
+                    continue;
+                }
+
+                let (pk_enc, pk_nonce) = state
+                    .vault
+                    .encrypt(pk_plain.as_bytes())
+                    .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+                let mut pp_enc_pair: Option<(Vec<u8>, Vec<u8>)> = None;
+                if let Some(pp) = cert
+                    .get("passphrase")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    if can_store_cert_passphrase {
+                        let pair = state
+                            .vault
+                            .encrypt(pp.as_bytes())
+                            .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+                        pp_enc_pair = Some(pair);
+                    } else {
+                        push_warning(format!(
+                            "Gespeicherte Passphrase für „{effective_name}“ wurde gemäß Gruppenrecht nicht übernommen."
+                        ));
+                    }
+                }
+
+                let priv_file: String = cert
+                    .get("privateKeyFileName")
+                    .or_else(|| cert.get("privateKeyFile"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("zertifikat")
+                    .chars()
+                    .take(120)
+                    .collect();
+                let pub_file: String = cert
+                    .get("publicKeyFileName")
+                    .or_else(|| cert.get("publicKeyFile"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("zertifikat.pub")
+                    .chars()
+                    .take(120)
+                    .collect();
+                let final_cert_file = if effective_cert_content.is_empty() {
+                    String::new()
+                } else {
+                    effective_cert_file
+                };
+                let formatted_pub = format!("{}\n", pub_plain.trim());
+                let formatted_cert = if effective_cert_content.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", effective_cert_content.trim())
+                };
+
+                match state.db.insert_imported_user_certificate(
+                    &user.id,
+                    &user.username,
+                    &effective_name,
+                    &priv_file,
+                    &pub_file,
+                    &final_cert_file,
+                    &pk_enc,
+                    &pk_nonce,
+                    pp_enc_pair.as_ref().map(|p| p.0.as_slice()),
+                    pp_enc_pair.as_ref().map(|p| p.1.as_slice()),
+                    &formatted_pub,
+                    &formatted_cert,
+                    &inspection,
+                ) {
+                    Ok(()) => {
+                        existing_cert_names.insert(effective_name.to_lowercase());
+                        certificates_imported += 1;
+                    }
+                    Err(e) => {
+                        certificates_skipped += 1;
+                        push_warning(format!("Zertifikat „{base_name}“ übersprungen: {e}"));
+                    }
+                }
+            }
+        }
+    }
+
+    let now_iso = Utc::now().to_rfc3339();
+    let exported_at = payload
+        .get("exportedAt")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&now_iso);
+    let source_engine = payload
+        .get("sourceEngine")
+        .and_then(|v| v.as_str())
+        .unwrap_or("rust");
+
+    Ok(Json(serde_json::json!({
+        "imported": {
+            "exportedAt": exported_at,
+            "sourceEngine": source_engine,
+            "serversImported": servers_imported,
+            "serversSkipped": servers_skipped,
+            "categoriesCreated": categories_created,
+            "commandsImported": commands_imported,
+            "commandsSkipped": commands_skipped,
+            "certificatesImported": certificates_imported,
+            "certificatesSkipped": certificates_skipped,
+            "warnings": warnings,
+        }
+    })))
+}
+
 #[tokio::main]
 async fn main() {
     tracing_subscriber::fmt()
@@ -7513,6 +8246,11 @@ async fn main() {
         .route("/api/admin/database/test", post(api_admin_test_database))
         .route("/api/admin/database/migrate", post(api_admin_migrate_database))
         .route("/api/admin/config/export", post(api_admin_export_config))
+        .route("/api/account/export", post(api_account_export))
+        .route(
+            "/api/account/import",
+            post(api_account_import).layer(DefaultBodyLimit::max(26 * 1024 * 1024)),
+        )
         .route("/api/rust-project/files", get(api_rust_project_files))
         .fallback_service(spa_service)
         .layer(middleware::from_fn(security_headers_middleware))

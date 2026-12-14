@@ -21,6 +21,9 @@ SSH Console is built for internal infrastructure teams with strict access contro
    - All commands, servers, categories, certificates, and execution logs are **private** to their owner by default.
    - Administrators can share their own **commands**, **servers**, and **certificates** either with **all users** or with **selected users**.
    - Users can never view or export private keys or passphrases of shared certificates—they can only use them for SSH execution and shell sessions.
+4. **Personal Encrypted Export & Import (`.sshuserbackup`)**:
+   - Under **Account & Security**, any user can export **strictly their own** servers (IPs, categories & jump hosts), SSH commands/workflows, and SSH certificates/keys as a password-protected `.sshuserbackup` archive (**PBKDF2-HMAC-SHA256 with 600,000 iterations + AES-256-GCM**). Resources shared with them by other users are strictly excluded.
+   - Archives are **user-agnostic**: any user (on the same or another instance) who knows the encryption password can import the archive into their own account under **Account & Security → Import Export Archive**. Fresh IDs are generated, all secrets are re-encrypted under the local master key, and the importing user's group permissions are enforced server-side.
 
 ---
 

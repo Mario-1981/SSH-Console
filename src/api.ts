@@ -29,6 +29,8 @@ import type {
   User,
   UserApiKey,
   UserCertificate,
+  UserExportCounts,
+  UserExportImportSummary,
   UserGroup,
   UserRole,
   UserSecurityStatus,
@@ -1029,6 +1031,66 @@ export const api = {
     URL.revokeObjectURL(url);
     return { fileName, sizeBytes: blob.size };
   },
+
+  exportUserData: async (payload: {
+    password: string;
+    includeServers?: boolean;
+    includeCommands?: boolean;
+    includeCertificates?: boolean;
+  }): Promise<{ fileName: string; sizeBytes: number; counts: UserExportCounts | null }> => {
+    const res = await fetch('/api/account/export', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeaders(),
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      if (res.status === 401) {
+        setStoredToken(null);
+        unauthorizedHandler?.();
+      }
+      const err = (await res.json().catch(() => ({}))) as { error?: string };
+      throw new Error(err.error || `Export fehlgeschlagen (${res.status})`);
+    }
+    const headerName = res.headers.get('X-Backup-Filename');
+    const countsRaw = res.headers.get('X-Export-Counts');
+    let counts: UserExportCounts | null = null;
+    if (countsRaw) {
+      try {
+        counts = JSON.parse(countsRaw) as UserExportCounts;
+      } catch {
+        counts = null;
+      }
+    }
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const fileName = headerName || `ssh-console-user-export-${dateStamp}.sshuserbackup`;
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+    return { fileName, sizeBytes: blob.size, counts };
+  },
+
+  importUserData: (payload: {
+    backupContent: string;
+    password: string;
+    includeServers?: boolean;
+    includeCommands?: boolean;
+    includeCertificates?: boolean;
+    skipDuplicates?: boolean;
+  }) =>
+    request<{ imported: UserExportImportSummary }>('/api/account/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 
   // Rust Project
   listRustFiles: () => request<{ files: RustProjectFile[] }>('/api/rust-project/files'),

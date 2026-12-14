@@ -521,6 +521,25 @@ export interface BackupRestoreSummary {
   logsCount: number;
 }
 
+export interface UserExportCounts {
+  servers: number;
+  commands: number;
+  certificates: number;
+}
+
+export interface UserExportImportSummary {
+  exportedAt: string;
+  sourceEngine: string;
+  serversImported: number;
+  serversSkipped: number;
+  categoriesCreated: number;
+  commandsImported: number;
+  commandsSkipped: number;
+  certificatesImported: number;
+  certificatesSkipped: number;
+  warnings: string[];
+}
+
 export interface ServerCsvImportError {
   lineNumber: number;
   rawLine: string;

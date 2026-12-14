@@ -696,8 +696,23 @@ export default function App() {
               <AccountView
                 user={user}
                 settings={settings}
+                ownCounts={{
+                  servers: servers.filter((s) => s.userId === user.id).length,
+                  commands: commands.filter((c) => c.userId === user.id).length,
+                  certificates: certificates.filter((c) => c.userId === user.id).length,
+                }}
                 onUserUpdated={handleUserSecurityUpdated}
                 onUpdateSettings={setSettings}
+                onDataImported={async () => {
+                  const [srvRes, cmdRes, certRes] = await Promise.all([
+                    api.listServers(),
+                    api.listCommands(true),
+                    api.listCertificates(),
+                  ]);
+                  setServers(srvRes.servers);
+                  setCommands(cmdRes.commands);
+                  setCertificates(certRes.certificates);
+                }}
               />
             )}
 

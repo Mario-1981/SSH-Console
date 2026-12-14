@@ -21,6 +21,9 @@ SSH Console ist für interne Infrastruktur- und Betriebsteams konzipiert: Es gib
    - Alle Befehle, Server, Kategorien, Zertifikate und Ausführungs-Logs sind standardmäßig **privat** für ihren Ersteller.
    - Administratoren können eigene **Befehle**, **Server** und **Zertifikate** gezielt für **ausgewählte Benutzer** oder **alle Benutzer** freigeben.
    - Bei geteilten Zertifikaten werden niemals private Schlüssel oder gespeicherte Passphrases offengelegt – Benutzer können sie lediglich zur SSH-Ausführung bzw. Shell-Verbindung verwenden.
+4. **Persönlicher verschlüsselter Export & Import (`.sshuserbackup`)**:
+   - Unter **Konto & Sicherheit** kann jeder Benutzer **ausschließlich seine eigenen** Server (IPs, Kategorien & Jumphosts), SSH-Befehle/Workflows und SSH-Zertifikate/Schlüssel als passwortgeschütztes `.sshuserbackup`-Archiv (**PBKDF2-HMAC-SHA256 mit 600.000 Iterationen + AES-256-GCM**) exportieren. Mit dem Benutzer geteilte Ressourcen anderer Konten werden strikt ausgeschlossen.
+   - Das Archiv ist **benutzerunabhängig**: Jeder andere Benutzer (auf derselben oder einer anderen Instanz) kann die Datei unter **Konto & Sicherheit → Export-Archiv importieren** mit dem Export-Passwort in sein eigenes Konto übernehmen. Dabei werden neue IDs vergeben, alle Geheimnisse lokal neu verschlüsselt und die Berechtigungen der eigenen Benutzergruppe serverseitig geprüft.
 
 ---
 

@@ -11,6 +11,8 @@ use zeroize::Zeroizing;
 
 pub const BACKUP_FORMAT: &str = "ssh-console-encrypted-backup";
 pub const BACKUP_VERSION: u32 = 1;
+pub const USER_EXPORT_FORMAT: &str = "ssh-console-user-export";
+pub const USER_EXPORT_VERSION: u32 = 1;
 pub const BACKUP_KDF: &str = "pbkdf2-sha256";
 pub const BACKUP_CIPHER: &str = "aes-256-gcm";
 pub const BACKUP_PBKDF2_ITERATIONS: u32 = 600_000;
@@ -18,6 +20,7 @@ pub const MIN_BACKUP_PBKDF2_ITERATIONS: u32 = 100_000;
 pub const MAX_BACKUP_PBKDF2_ITERATIONS: u32 = 2_000_000;
 pub const MAX_BACKUP_FILE_BYTES: usize = 25 * 1024 * 1024;
 const BACKUP_AAD: &[u8] = b"ssh-console-backup:v1";
+const USER_EXPORT_AAD: &[u8] = b"ssh-console-user-export:v1";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -45,7 +48,36 @@ pub struct ExportConfigRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct ExportUserDataRequest {
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub include_servers: bool,
+    #[serde(default = "default_true")]
+    pub include_commands: bool,
+    #[serde(default = "default_true")]
+    pub include_certificates: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ImportUserDataRequest {
+    #[serde(alias = "backup")]
+    pub backup_content: String,
+    pub password: String,
+    #[serde(default = "default_true")]
+    pub include_servers: bool,
+    #[serde(default = "default_true")]
+    pub include_commands: bool,
+    #[serde(default = "default_true")]
+    pub include_certificates: bool,
+    #[serde(default = "default_true")]
+    pub skip_duplicates: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RestoreSetupBackupRequest {
+    #[serde(alias = "backupContent")]
     pub backup: String,
     pub password: String,
 }
@@ -224,6 +256,12 @@ pub fn decrypt_config_backup(
     let envelope: EncryptedConfigBackupEnvelope = serde_json::from_str(raw_text)
         .map_err(|_| "Ungültiges Backup-Dateiformat (kein gültiges JSON-Archiv).".to_string())?;
 
+    if envelope.format == USER_EXPORT_FORMAT {
+        return Err(
+            "Diese Datei ist ein persönlicher Benutzer-Export (.sshuserbackup) und kein vollständiges System-Backup. Bitte importieren Sie sie nach der Anmeldung unter „Konto & Sicherheit“."
+                .into(),
+        );
+    }
     if envelope.format != BACKUP_FORMAT {
         return Err("Diese Datei ist kein gültiger SSH-Console-Konfigurationsexport.".into());
     }
@@ -296,6 +334,160 @@ pub fn decrypt_config_backup(
         return Err(
             "Die Backup-Datei enthält keine vollständige SSH-Console-Konfiguration.".into(),
         );
+    }
+
+    Ok((envelope, payload))
+}
+
+pub fn encrypt_user_export(
+    payload: &Value,
+    exported_at: &str,
+    password: &str,
+) -> Result<EncryptedConfigBackupEnvelope, String> {
+    if password.chars().count() < 8 {
+        return Err("Das Export-Passwort muss mindestens 8 Zeichen lang sein.".into());
+    }
+
+    let mut salt = [0u8; 16];
+    let mut iv = [0u8; 12];
+    rand::rngs::OsRng.fill_bytes(&mut salt);
+    rand::rngs::OsRng.fill_bytes(&mut iv);
+
+    let key = pbkdf2_hmac_sha256(password.as_bytes(), &salt, BACKUP_PBKDF2_ITERATIONS);
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(payload)
+            .map_err(|e| format!("Export-Daten konnten nicht serialisiert werden: {e}"))?,
+    );
+
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
+        .map_err(|e| format!("AES-Initialisierungsfehler: {e}"))?;
+    let nonce = Nonce::from_slice(&iv);
+    let combined = cipher
+        .encrypt(
+            nonce,
+            Payload {
+                msg: plaintext.as_slice(),
+                aad: USER_EXPORT_AAD,
+            },
+        )
+        .map_err(|e| format!("Export-Verschlüsselung fehlgeschlagen: {e}"))?;
+
+    if combined.len() < 16 {
+        return Err("Ungültige AES-GCM-Ausgabe.".into());
+    }
+    let split_at = combined.len() - 16;
+    let ciphertext = &combined[..split_at];
+    let tag = &combined[split_at..];
+
+    Ok(EncryptedConfigBackupEnvelope {
+        format: USER_EXPORT_FORMAT.to_string(),
+        version: USER_EXPORT_VERSION,
+        exported_at: exported_at.to_string(),
+        source_engine: "rust".to_string(),
+        kdf: BACKUP_KDF.to_string(),
+        iterations: BACKUP_PBKDF2_ITERATIONS,
+        salt: STANDARD.encode(salt),
+        cipher: BACKUP_CIPHER.to_string(),
+        iv: STANDARD.encode(iv),
+        tag: STANDARD.encode(tag),
+        ciphertext: STANDARD.encode(ciphertext),
+    })
+}
+
+pub fn decrypt_user_export(
+    raw_text: &str,
+    password: &str,
+) -> Result<(EncryptedConfigBackupEnvelope, Value), String> {
+    if raw_text.trim().is_empty() {
+        return Err("Die Export-Datei ist leer.".into());
+    }
+    if raw_text.len() > MAX_BACKUP_FILE_BYTES {
+        return Err("Die Export-Datei überschreitet die maximale Größe von 25 MB.".into());
+    }
+    if password.is_empty() {
+        return Err("Bitte geben Sie das Passwort für die Export-Datei ein.".into());
+    }
+
+    let envelope: EncryptedConfigBackupEnvelope = serde_json::from_str(raw_text)
+        .map_err(|_| "Ungültiges Dateiformat (kein gültiges JSON-Archiv).".to_string())?;
+
+    if envelope.format == BACKUP_FORMAT {
+        return Err(
+            "Diese Datei ist ein vollständiges Admin-Systembackup (.sshbackup) und kein persönlicher Benutzer-Export. System-Backups können nur bei der Ersteinrichtung importiert werden."
+                .into(),
+        );
+    }
+    if envelope.format != USER_EXPORT_FORMAT {
+        return Err("Diese Datei ist kein gültiger SSH-Console-Benutzerexport (.sshuserbackup).".into());
+    }
+    if envelope.version != USER_EXPORT_VERSION {
+        return Err(format!(
+            "Nicht unterstützte Export-Version ({}).",
+            envelope.version
+        ));
+    }
+    if envelope.kdf != BACKUP_KDF || envelope.cipher != BACKUP_CIPHER {
+        return Err("Nicht unterstütztes Verschlüsselungsverfahren in der Export-Datei.".into());
+    }
+    if !(MIN_BACKUP_PBKDF2_ITERATIONS..=MAX_BACKUP_PBKDF2_ITERATIONS).contains(&envelope.iterations) {
+        return Err("Ungültige KDF-Parameter in der Export-Datei.".into());
+    }
+
+    let salt = STANDARD
+        .decode(envelope.salt.trim())
+        .map_err(|_| "Ungültige Krypto-Parameter (Salt) in der Export-Datei.".to_string())?;
+    let iv = STANDARD
+        .decode(envelope.iv.trim())
+        .map_err(|_| "Ungültige Krypto-Parameter (IV) in der Export-Datei.".to_string())?;
+    let tag = STANDARD
+        .decode(envelope.tag.trim())
+        .map_err(|_| "Ungültige Krypto-Parameter (Tag) in der Export-Datei.".to_string())?;
+    let ciphertext = STANDARD
+        .decode(envelope.ciphertext.trim())
+        .map_err(|_| "Ungültige Krypto-Parameter (Ciphertext) in der Export-Datei.".to_string())?;
+
+    if !(16..=64).contains(&salt.len())
+        || iv.len() != 12
+        || tag.len() != 16
+        || ciphertext.is_empty()
+    {
+        return Err("Ungültige Krypto-Parameter in der Export-Datei.".into());
+    }
+
+    let key = pbkdf2_hmac_sha256(password.as_bytes(), &salt, envelope.iterations);
+    let cipher = Aes256Gcm::new_from_slice(key.as_ref())
+        .map_err(|e| format!("AES-Initialisierungsfehler: {e}"))?;
+    let nonce = Nonce::from_slice(&iv);
+
+    let mut combined = Vec::with_capacity(ciphertext.len() + tag.len());
+    combined.extend_from_slice(&ciphertext);
+    combined.extend_from_slice(&tag);
+
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: combined.as_slice(),
+                    aad: USER_EXPORT_AAD,
+                },
+            )
+            .map_err(|_| {
+                "Entschlüsselung fehlgeschlagen: Falsches Passwort oder beschädigte Export-Datei."
+                    .to_string()
+            })?,
+    );
+
+    let payload: Value = serde_json::from_slice(plaintext.as_slice()).map_err(|_| {
+        "Die entschlüsselte Datei enthält beschädigte Exportdaten.".to_string()
+    })?;
+
+    if !payload.is_object()
+        || (!payload.get("servers").is_some_and(|v| v.is_array())
+            && !payload.get("commands").is_some_and(|v| v.is_array())
+            && !payload.get("certificates").is_some_and(|v| v.is_array()))
+    {
+        return Err("Die Export-Datei enthält keine gültigen Benutzerdaten.".into());
     }
 
     Ok((envelope, payload))
