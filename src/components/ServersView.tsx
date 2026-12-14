@@ -21,6 +21,7 @@ import {
   SlidersHorizontal,
   Route,
   Upload,
+  Atom,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
@@ -39,12 +40,15 @@ import type {
   AppSettings,
   BmcCheckResult,
   JumpHost,
+  PostQuantumKexPolicy,
   ServerCategory,
   ServerCsvImportResponse,
+  ServerPostQuantumKex,
   ShareableUser,
   User,
   UserServer,
 } from '../types';
+import { isPostQuantumKexAlgorithm } from '../types';
 
 interface ServersViewProps {
   user: User;
@@ -52,6 +56,7 @@ interface ServersViewProps {
   servers: UserServer[];
   globalPingAllowed?: boolean;
   allowInsecureHostKey?: boolean;
+  globalPostQuantumKex?: PostQuantumKexPolicy;
   onUpdateSettings?: (settings: AppSettings) => void;
   onRefresh: () => Promise<void>;
 }
@@ -68,10 +73,11 @@ export function ServersView({
   servers,
   globalPingAllowed = true,
   allowInsecureHostKey = false,
+  globalPostQuantumKex = 'off',
   onUpdateSettings,
   onRefresh,
 }: ServersViewProps) {
-  const { locale, tr } = useI18n();
+  const { locale, tr, formatDateTime } = useI18n();
   const isAdmin = user.role === 'admin';
   const canManageServers = isAdmin || user.permissions?.manageOwnServers !== false;
   const canShare = isAdmin || Boolean(user.permissions?.shareResources);
@@ -86,6 +92,7 @@ export function ServersView({
   const [jumpHosts, setJumpHosts] = useState<JumpHost[]>([]);
   const [pingEnabled, setPingEnabled] = useState(true);
   const [ignoreHostKey, setIgnoreHostKey] = useState(false);
+  const [postQuantumKex, setPostQuantumKex] = useState<ServerPostQuantumKex>('default');
   const [selectedCategories, setSelectedCategories] = useState<string[]>([]);
   const [savedCategories, setSavedCategories] = useState<ServerCategory[]>([]);
   const [newCategoryName, setNewCategoryName] = useState('');
@@ -357,6 +364,7 @@ export function ServersView({
     setJumpHosts([]);
     setPingEnabled(true);
     setIgnoreHostKey(false);
+    setPostQuantumKex('default');
     setSelectedCategories([]);
     setInlineCategoryName('');
     setShareOnCreate(false);
@@ -377,6 +385,7 @@ export function ServersView({
     setJumpHosts(hops);
     setPingEnabled(hops.length > 0 ? false : srv.pingEnabled !== false);
     setIgnoreHostKey(Boolean(srv.ignoreHostKey));
+    setPostQuantumKex(srv.postQuantumKex ?? 'default');
     setSelectedCategories(srv.categories ?? []);
     setInlineCategoryName('');
     setShareOnCreate(false);
@@ -450,6 +459,7 @@ export function ServersView({
           jumpHosts: finalJumpHosts,
           pingEnabled: effectivePingEnabled,
           ignoreHostKey,
+          postQuantumKex,
           categories: selectedCategories,
         });
         // Clear stale BMC check results when IPs changed
@@ -469,6 +479,7 @@ export function ServersView({
           jumpHosts: finalJumpHosts,
           pingEnabled: effectivePingEnabled,
           ignoreHostKey: allowInsecureHostKey ? ignoreHostKey : false,
+          postQuantumKex,
           categories: selectedCategories,
           ...(canShare && shareOnCreate ? { sharedWithAll: true, sharedWithUserIds: [] } : {}),
         });
@@ -1161,6 +1172,58 @@ export function ServersView({
             </span>
           </label>
 
+          <div className="flex flex-wrap items-center gap-2.5 text-xs">
+            <label
+              htmlFor="srv-pq-kex"
+              className="inline-flex items-center gap-1.5 font-medium text-slate-700 dark:text-slate-300"
+            >
+              <Atom className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+              <span>{tr('Post-Quantum SSH-KEX:', 'Post-Quantum SSH KEX:')}</span>
+            </label>
+            <select
+              id="srv-pq-kex"
+              value={postQuantumKex}
+              onChange={(e) => setPostQuantumKex(e.target.value as ServerPostQuantumKex)}
+              className="px-2.5 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            >
+              <option value="default">
+                {tr(
+                  `Globalvorgabe (${
+                    globalPostQuantumKex === 'strict'
+                      ? 'Erzwungen'
+                      : globalPostQuantumKex === 'preferred'
+                        ? 'Bevorzugt'
+                        : 'Aus'
+                  })`,
+                  `Global Default (${
+                    globalPostQuantumKex === 'strict'
+                      ? 'Strict'
+                      : globalPostQuantumKex === 'preferred'
+                        ? 'Preferred'
+                        : 'Off'
+                  })`
+                )}
+              </option>
+              <option value="preferred">
+                {tr('Bevorzugt (Hybrid PQ + Fallback)', 'Preferred (Hybrid PQ + Fallback)')}
+              </option>
+              <option value="strict">
+                {tr('Erzwungen (Nur Post-Quantum)', 'Strict (Post-Quantum Only)')}
+              </option>
+              <option value="off">
+                {tr('Aus (OpenSSH-Standard)', 'Off (OpenSSH Default)')}
+              </option>
+            </select>
+            {globalPostQuantumKex === 'strict' && postQuantumKex !== 'strict' && (
+              <span className="text-[11px] text-blue-700 dark:text-blue-400">
+                {tr(
+                  'Hinweis: Global vom Admin auf „Erzwungen“ festgelegt – gilt für alle Verbindungen.',
+                  'Note: Globally enforced as "Strict" by admin — applies to all connections.'
+                )}
+              </span>
+            )}
+          </div>
+
           {canShare && !editingId && (
             <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
               <input
@@ -1696,6 +1759,80 @@ export function ServersView({
                               <span>{tr('Key löschen', 'Reset Key')}</span>
                             </button>
                           )}
+
+                          {(() => {
+                            const effPq: PostQuantumKexPolicy =
+                              globalPostQuantumKex === 'strict'
+                                ? 'strict'
+                                : srv.postQuantumKex && srv.postQuantumKex !== 'default'
+                                  ? srv.postQuantumKex
+                                  : globalPostQuantumKex;
+                            const lastKex = srv.lastKexAlgorithm?.trim() || '';
+                            const lastKexIsPq = isPostQuantumKexAlgorithm(lastKex);
+                            const lastKexTime = srv.lastKexAt ? formatDateTime(srv.lastKexAt) : '';
+
+                            return (
+                              <>
+                                {effPq !== 'off' && (
+                                  <span
+                                    title={
+                                      effPq === 'strict'
+                                        ? tr(
+                                            'Richtlinie: Post-Quantum SSH-KEX erzwungen (ML-KEM-768 / sntrup761)',
+                                            'Policy: Post-Quantum SSH KEX strictly enforced (ML-KEM-768 / sntrup761)'
+                                          )
+                                        : tr(
+                                            'Richtlinie: Post-Quantum SSH-KEX bevorzugt (mit klassischem Fallback)',
+                                            'Policy: Post-Quantum SSH KEX preferred (with classical fallback)'
+                                          )
+                                    }
+                                    className={`inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border ${
+                                      effPq === 'strict'
+                                        ? 'text-blue-900 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800/70'
+                                        : 'text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700'
+                                    }`}
+                                  >
+                                    <Atom className="w-3 h-3 shrink-0 text-blue-700 dark:text-blue-400" />
+                                    <span>{effPq === 'strict' ? 'PQ Strict' : 'PQ'}</span>
+                                  </span>
+                                )}
+                                {lastKex &&
+                                  (lastKexIsPq ? (
+                                    <span
+                                      title={tr(
+                                        `Letzte Verbindung: Post-Quantum aktiv (${lastKex})${lastKexTime ? ` · ${lastKexTime}` : ''}`,
+                                        `Last connection: Post-Quantum active (${lastKex})${lastKexTime ? ` · ${lastKexTime}` : ''}`
+                                      )}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border text-emerald-900 dark:text-emerald-200 bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800/70"
+                                    >
+                                      <ShieldCheck className="w-3 h-3 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                                      <span>{tr('PQ aktiv', 'PQ active')}</span>
+                                    </span>
+                                  ) : effPq !== 'off' ? (
+                                    <span
+                                      title={tr(
+                                        `Letzte Verbindung: Klassischer Fallback (${lastKex}) – Zielserver unterstützt keinen PQ-KEX${lastKexTime ? ` · ${lastKexTime}` : ''}`,
+                                        `Last connection: Classical fallback (${lastKex}) — target server does not support PQ KEX${lastKexTime ? ` · ${lastKexTime}` : ''}`
+                                      )}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border text-amber-900 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800/70"
+                                    >
+                                      <ShieldAlert className="w-3 h-3 shrink-0 text-amber-600 dark:text-amber-400" />
+                                      <span>{tr('Fallback', 'Fallback')}</span>
+                                    </span>
+                                  ) : (
+                                    <span
+                                      title={tr(
+                                        `Letzte Verbindung: Klassischer KEX (${lastKex})${lastKexTime ? ` · ${lastKexTime}` : ''}`,
+                                        `Last connection: Classical KEX (${lastKex})${lastKexTime ? ` · ${lastKexTime}` : ''}`
+                                      )}
+                                      className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-mono rounded border text-slate-600 dark:text-slate-400 bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700"
+                                    >
+                                      <span>{tr('Klassisch', 'Classical')}</span>
+                                    </span>
+                                  ))}
+                              </>
+                            );
+                          })()}
                         </div>
                       </td>
                       <td className="py-3 px-4 text-xs whitespace-nowrap">
@@ -1786,6 +1923,7 @@ export function ServersView({
           currentUserId={user.id}
           users={users}
           allowInsecureHostKey={allowInsecureHostKey}
+          globalPostQuantumKex={globalPostQuantumKex}
           selectableCategories={selectableCategories}
           initialFocus={bulkDialogFocus}
           onCreateCategory={

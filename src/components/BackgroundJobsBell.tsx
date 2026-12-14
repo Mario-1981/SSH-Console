@@ -18,10 +18,11 @@ import {
   X,
   XCircle,
   Activity,
+  Atom,
 } from 'lucide-react';
 import { useI18n } from '../i18n';
 import { computeJobProgress, formatSecondsCompact } from '../jobProgress';
-import type { ActiveTab, BackgroundJob } from '../types';
+import { isPostQuantumKexAlgorithm, type ActiveTab, type BackgroundJob } from '../types';
 
 const BENIGN_KNOWN_HOSTS_ADDED_RE =
   /^Warning:\s+Permanently added\s+'[^']+'(?:\s+\([^)]+\))?\s+to the list of known hosts\.$/i;
@@ -705,7 +706,7 @@ export function BackgroundJobsBell({
                       className="border border-slate-800 rounded-md overflow-hidden bg-slate-950/60 dark:bg-black/75"
                     >
                       <div className="px-4 py-2.5 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2 bg-slate-900/80">
-                        <div className="flex items-center gap-2 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-wrap">
                           {ok ? (
                             <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
                           ) : (
@@ -716,6 +717,31 @@ export function BackgroundJobsBell({
                           </span>
                           <span className="text-slate-600 dark:text-slate-400">·</span>
                           <span className="text-blue-300 truncate">{res.commandName}</span>
+                          {res.negotiatedKex &&
+                            (isPostQuantumKexAlgorithm(res.negotiatedKex) ? (
+                              <span
+                                title={tr(
+                                  `Post-Quantum-KEX aktiv: ${res.negotiatedKex}`,
+                                  `Post-Quantum KEX active: ${res.negotiatedKex}`
+                                )}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-emerald-700/70 bg-emerald-950/80 text-emerald-300 text-[10px] font-medium shrink-0"
+                              >
+                                <Atom className="w-2.5 h-2.5 shrink-0" />
+                                <span>PQ · {res.negotiatedKex}</span>
+                              </span>
+                            ) : (
+                              <span
+                                title={tr(
+                                  `Klassischer SSH-KEX: ${res.negotiatedKex}`,
+                                  `Classical SSH KEX: ${res.negotiatedKex}`
+                                )}
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-700/70 bg-amber-950/70 text-amber-300 text-[10px] font-medium shrink-0"
+                              >
+                                <span>
+                                  {tr('Klassisch', 'Classical')} · {res.negotiatedKex}
+                                </span>
+                              </span>
+                            ))}
                         </div>
                         <div className="flex items-center gap-3 tabular-nums shrink-0">
                           {hasCopyable && (

@@ -13,19 +13,28 @@ import {
   Users,
   UserCheck,
   SlidersHorizontal,
+  Atom,
 } from 'lucide-react';
 import { translateCategory, useI18n } from '../i18n';
-import type { ShareableUser, SshCommand, UserServer } from '../types';
+import type {
+  PostQuantumKexPolicy,
+  ServerPostQuantumKex,
+  ShareableUser,
+  SshCommand,
+  UserServer,
+} from '../types';
 import { SearchableSelect } from './SearchableSelect';
 import { hasJumpHosts } from './JumpHostChainEditor';
 
 type ShareBulkMode = 'unchanged' | 'private' | 'all' | 'selected';
 type TriState = 'unchanged' | 'on' | 'off';
+type PqBulkMode = 'unchanged' | ServerPostQuantumKex;
 type CategoryBulkAction = 'unchanged' | 'add' | 'remove' | 'replace';
 
 export interface BulkServersPayload {
   pingEnabled?: boolean;
   ignoreHostKey?: boolean;
+  postQuantumKex?: ServerPostQuantumKex;
   categoriesAction?: 'add' | 'remove' | 'replace';
   categories?: string[];
   sharing?: { sharedWithAll: boolean; sharedWithUserIds: string[] };
@@ -38,6 +47,7 @@ interface BulkServersDialogProps {
   currentUserId: string;
   users: ShareableUser[];
   allowInsecureHostKey: boolean;
+  globalPostQuantumKex?: PostQuantumKexPolicy;
   selectableCategories: string[];
   initialFocus?: 'all' | 'categories' | 'sharing';
   onCreateCategory?: (name: string) => Promise<string | null>;
@@ -52,6 +62,7 @@ export function BulkServersDialog({
   currentUserId,
   users,
   allowInsecureHostKey,
+  globalPostQuantumKex = 'off',
   selectableCategories,
   initialFocus = 'all',
   onCreateCategory,
@@ -61,6 +72,7 @@ export function BulkServersDialog({
   const { tr } = useI18n();
   const [pingMode, setPingMode] = useState<TriState>('unchanged');
   const [hostKeyMode, setHostKeyMode] = useState<TriState>('unchanged');
+  const [pqMode, setPqMode] = useState<PqBulkMode>('unchanged');
   const [catAction, setCatAction] = useState<CategoryBulkAction>(
     initialFocus === 'categories' && canManageServers ? 'add' : 'unchanged'
   );
@@ -146,6 +158,9 @@ export function BulkServersDialog({
       // 'on' => verify host keys (ignoreHostKey = false); 'off' => bypass (ignoreHostKey = true)
       payload.ignoreHostKey = hostKeyMode === 'off';
     }
+    if (canManageServers && pqMode !== 'unchanged') {
+      payload.postQuantumKex = pqMode;
+    }
     if (canManageServers && catAction !== 'unchanged') {
       if ((catAction === 'add' || catAction === 'remove') && chosenCategories.length === 0) {
         setError(
@@ -178,6 +193,7 @@ export function BulkServersDialog({
     if (
       payload.pingEnabled === undefined &&
       payload.ignoreHostKey === undefined &&
+      payload.postQuantumKex === undefined &&
       payload.categoriesAction === undefined &&
       payload.sharing === undefined
     ) {
@@ -376,6 +392,47 @@ export function BulkServersDialog({
                 <ShieldAlert className="w-3.5 h-3.5 text-amber-700 dark:text-amber-400 shrink-0" />
                 <span>{tr('Nein · Ignorieren', 'No · Bypass')}</span>
               </button>
+            </div>
+          </div>
+          )}
+
+          {/* 2b. Post-Quantum SSH KEX */}
+          {canManageServers && (
+          <div className="border border-slate-200 dark:border-slate-800 rounded-md p-4 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Atom className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+                {tr('Post-Quantum SSH-Verschlüsselung (KEX)', 'Post-Quantum SSH Encryption (KEX)')}
+              </p>
+              {globalPostQuantumKex === 'strict' && (
+                <span className="text-[11px] text-blue-700 dark:text-blue-400 font-medium">
+                  {tr('Global vom Admin erzwungen', 'Globally enforced by admin')}
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+              {(
+                [
+                  { id: 'unchanged' as PqBulkMode, label: tr('Unverändert', 'Unchanged') },
+                  { id: 'default' as PqBulkMode, label: tr('Global', 'Global') },
+                  { id: 'off' as PqBulkMode, label: tr('Aus', 'Off') },
+                  { id: 'preferred' as PqBulkMode, label: tr('Bevorzugt', 'Preferred') },
+                  { id: 'strict' as PqBulkMode, label: tr('Erzwungen', 'Strict') },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  onClick={() => setPqMode(opt.id)}
+                  className={`px-2.5 py-2 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                    pqMode === opt.id
+                      ? 'bg-blue-50 dark:bg-blue-950/40 text-blue-900 dark:text-blue-200 border-blue-400'
+                      : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800/60'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
             </div>
           </div>
           )}

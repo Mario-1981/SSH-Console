@@ -12,13 +12,23 @@ import {
   findOpenSshBinary,
   formatJumpHostEndpoint,
   formatProxyJumpSpec,
+  isPostQuantumKexAlgorithm,
+  parseSshDebugLog,
+  resolveKexAlgorithmsOption,
   writeEphemeralSshConfig,
 } from './sshRunner.ts';
-import { decryptSecret, store, type JumpHost, type UserCertificateBundle } from './store.ts';
+import {
+  decryptSecret,
+  store,
+  type JumpHost,
+  type PostQuantumKexPolicy,
+  type UserCertificateBundle,
+} from './store.ts';
 
 export interface ShellTicketPayload {
   userId: string;
   username: string;
+  serverId?: string;
   serverLabel: string;
   ipAddress: string;
   port: number;
@@ -27,6 +37,7 @@ export interface ShellTicketPayload {
   certificateId: string;
   passphrase?: string;
   ignoreHostKey: boolean;
+  postQuantumKex: PostQuantumKexPolicy;
   cols: number;
   rows: number;
 }
@@ -70,7 +81,7 @@ function consumeShellTicket(token: string): ShellTicketPayload | null {
 }
 
 function wipeAndRemoveDir(dir: string) {
-  for (const name of ['zertifikat', 'passphrase', 'askpass.sh', 'ssh_config']) {
+  for (const name of ['zertifikat', 'passphrase', 'askpass.sh', 'ssh_config', 'kex.log']) {
     try {
       const target = path.join(dir, name);
       if (fs.existsSync(target)) {
@@ -309,6 +320,13 @@ async function runSandboxPreviewShell(
       ? `${jumpHosts.map((h) => formatJumpHostEndpoint(h)).join(' -> ')} -> ${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`
       : '';
 
+  const pqMode: PostQuantumKexPolicy = ticket.postQuantumKex || 'off';
+  const kexResolution = resolveKexAlgorithmsOption(pqMode);
+  const displayKexArgs =
+    kexResolution.ok && kexResolution.displayKexOption
+      ? ['-o', `KexAlgorithms=${kexResolution.displayKexOption}`]
+      : [];
+
   const hostKeyArgs = ticket.ignoreHostKey
     ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
     : ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=<known_hosts>'];
@@ -326,6 +344,7 @@ async function runSandboxPreviewShell(
     'PasswordAuthentication=no',
     '-o',
     'KbdInteractiveAuthentication=no',
+    ...displayKexArgs,
     ...hostKeyArgs,
     '-o',
     'ConnectTimeout=10',
@@ -339,8 +358,19 @@ async function runSandboxPreviewShell(
     mode: 'sandbox-preview',
     target: `${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`,
     jumpHosts,
+    postQuantumKex: pqMode,
     certificateName: certificate.name,
   });
+
+  const simulatedKex = pqMode === 'off' ? 'curve25519-sha256' : 'mlkem768x25519-sha256';
+  sendJson(ws, {
+    type: 'kex',
+    negotiatedKex: simulatedKex,
+    postQuantumActive: isPostQuantumKexAlgorithm(simulatedKex),
+  });
+  if (ticket.serverId) {
+    store.recordServerLastKex(ticket.serverId, simulatedKex);
+  }
 
   const probe = jumpHosts.length > 0 ? null : await probeTcpBanner(ticket.ipAddress, ticket.port, 1800);
 
@@ -349,6 +379,15 @@ async function runSandboxPreviewShell(
     `Ziel:          \x1b[1m${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}\x1b[0m${ticket.serverLabel ? ` (${ticket.serverLabel})` : ''}`,
     ...(jumpHosts.length > 0
       ? [`Jumphost-Pfad: \x1b[36m${jumpRouteDisplay}\x1b[0m`]
+      : []),
+    ...(pqMode !== 'off'
+      ? [
+          `Post-Quantum:  \x1b[32m${
+            pqMode === 'strict'
+              ? 'Erzwungen (Nur ML-KEM-768 / sntrup761 + X25519)'
+              : 'Bevorzugt (PQ-Hybrid mit Fallback)'
+          }\x1b[0m`,
+        ]
       : []),
     `Zertifikat:    ${certificate.name} (${hasCert ? '3-Dateien-Verbund' : '2-Dateien-Schlüsselpaar'})`,
     `Fingerabdruck: ${meta.pubKeyFingerprint || '—'}`,
@@ -404,6 +443,7 @@ async function runSandboxPreviewShell(
     stdout: 'Interaktive SSH-Shell (Vorschau-Modus ohne /usr/bin/ssh)',
     stderr: '',
     durationMs: Date.now() - startedAt,
+    negotiatedKex: exitCode === 0 ? simulatedKex : undefined,
   });
 
   sendJson(ws, {
@@ -429,6 +469,12 @@ function startLiveOpenSshShell(
   const hasCert = Boolean(certificate.certContent && certificate.certContent.trim());
   const jumpHosts = Array.isArray(ticket.jumpHosts) ? ticket.jumpHosts : [];
   const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
+  const pqMode: PostQuantumKexPolicy = ticket.postQuantumKex || 'off';
+  const kexResolution = resolveKexAlgorithmsOption(pqMode);
+  const displayKexArgs =
+    kexResolution.ok && kexResolution.displayKexOption
+      ? ['-o', `KexAlgorithms=${kexResolution.displayKexOption}`]
+      : [];
   const displayHostKeyArgs = ticket.ignoreHostKey
     ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
     : ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=<known_hosts>'];
@@ -445,6 +491,7 @@ function startLiveOpenSshShell(
     'PasswordAuthentication=no',
     '-o',
     'KbdInteractiveAuthentication=no',
+    ...displayKexArgs,
     ...displayHostKeyArgs,
     '-o',
     'ConnectTimeout=10',
@@ -453,9 +500,46 @@ function startLiveOpenSshShell(
     `${ticket.sshUser}@${ticket.ipAddress}`,
   ].join(' ');
 
+  let kexPollTimer: NodeJS.Timeout | null = null;
+  let detectedKex = '';
+  let kexEmitted = false;
+  const kexLogPath = path.join(tempDir, 'kex.log');
+
+  const stopKexPolling = () => {
+    if (kexPollTimer) {
+      clearInterval(kexPollTimer);
+      kexPollTimer = null;
+    }
+  };
+
+  const inspectKexLog = (emitErrorsOnFailure: boolean): string[] => {
+    try {
+      if (!fs.existsSync(kexLogPath)) return [];
+      const raw = fs.readFileSync(kexLogPath, 'utf8');
+      const parsed = parseSshDebugLog(raw);
+      if (parsed.negotiatedKex && !kexEmitted) {
+        detectedKex = parsed.negotiatedKex;
+        kexEmitted = true;
+        stopKexPolling();
+        sendJson(ws, {
+          type: 'kex',
+          negotiatedKex: detectedKex,
+          postQuantumActive: isPostQuantumKexAlgorithm(detectedKex),
+        });
+        if (ticket.serverId) {
+          store.recordServerLastKex(ticket.serverId, detectedKex);
+        }
+      }
+      return emitErrorsOnFailure ? parsed.errorLines : [];
+    } catch {
+      return [];
+    }
+  };
+
   const cleanup = () => {
     if (cleanedUp) return;
     cleanedUp = true;
+    stopKexPolling();
     try {
       if (child && !child.killed) {
         child.kill('SIGTERM');
@@ -466,7 +550,7 @@ function startLiveOpenSshShell(
     wipeAndRemoveDir(tempDir);
   };
 
-  const recordLog = (exitCode: number, note: string) => {
+  const recordLog = (exitCode: number, note: string, stderrText = '') => {
     if (logged) return;
     logged = true;
     store.addLog({
@@ -485,13 +569,15 @@ function startLiveOpenSshShell(
       sshInvocation: displayInvocation,
       exitCode,
       stdout: note,
-      stderr: '',
+      stderr: stderrText,
       durationMs: Date.now() - startedAt,
+      negotiatedKex: detectedKex || undefined,
     });
   };
 
   try {
     fs.chmodSync(tempDir, 0o700);
+    fs.writeFileSync(kexLogPath, '', { mode: 0o600 });
     const privKeyPath = path.join(tempDir, 'zertifikat');
     const pubKeyPath = path.join(tempDir, 'zertifikat.pub');
     const certPath = path.join(tempDir, 'zertifikat-cert.pub');
@@ -526,6 +612,14 @@ function startLiveOpenSshShell(
           'HashKnownHosts=no',
         ];
 
+    if (!kexResolution.ok) {
+      cleanup();
+      sendJson(ws, { type: 'error', message: kexResolution.error });
+      recordLog(255, kexResolution.error, kexResolution.error);
+      if (ws.readyState === WebSocket.OPEN) ws.close(1008, 'Post-Quantum KEX unavailable');
+      return;
+    }
+
     let sshArgs: string[];
     if (proxyJumpSpec) {
       const sshConfigPath = writeEphemeralSshConfig({
@@ -534,11 +628,15 @@ function startLiveOpenSshShell(
         certPath: hasCert ? certPath : undefined,
         ignoreHostKey: Boolean(ticket.ignoreHostKey),
         knownHostsPath,
+        kexAlgorithms: kexResolution.liveKexOption,
         useAskPass: Boolean(effectivePassphrase),
         interactiveShell: true,
       });
       sshArgs = [
         '-tt',
+        '-v',
+        '-E',
+        kexLogPath,
         '-F',
         sshConfigPath,
         '-o',
@@ -550,6 +648,9 @@ function startLiveOpenSshShell(
     } else {
       sshArgs = [
         '-tt',
+        '-v',
+        '-E',
+        kexLogPath,
         '-i',
         privKeyPath,
         ...(hasCert ? ['-o', `CertificateFile=${certPath}`] : []),
@@ -559,6 +660,9 @@ function startLiveOpenSshShell(
         'PasswordAuthentication=no',
         '-o',
         'KbdInteractiveAuthentication=no',
+        ...(kexResolution.liveKexOption
+          ? ['-o', `KexAlgorithms=${kexResolution.liveKexOption}`]
+          : []),
         ...liveHostKeyArgs,
         '-o',
         'ConnectTimeout=10',
@@ -618,8 +722,18 @@ function startLiveOpenSshShell(
       mode: 'openssh-live',
       target: `${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`,
       jumpHosts,
+      postQuantumKex: pqMode,
       certificateName: certificate.name,
     });
+
+    let pollTicks = 0;
+    kexPollTimer = setInterval(() => {
+      pollTicks += 1;
+      inspectKexLog(false);
+      if (kexEmitted || pollTicks >= 100) {
+        stopKexPolling();
+      }
+    }, 150);
 
     child.stdout?.on('data', (chunk: Buffer) => {
       sendJson(ws, { type: 'output', data: chunk.toString('utf8') });
@@ -631,16 +745,24 @@ function startLiveOpenSshShell(
 
     child.on('error', (err) => {
       sendJson(ws, { type: 'error', message: `SSH-Prozessfehler: ${err.message}` });
-      recordLog(255, `SSH-Prozessfehler: ${err.message}`);
+      recordLog(255, `SSH-Prozessfehler: ${err.message}`, err.message);
       cleanup();
       if (ws.readyState === WebSocket.OPEN) ws.close();
     });
 
     child.on('exit', (code, signal) => {
+      stopKexPolling();
       const exitCode = typeof code === 'number' ? code : signal ? 128 : 0;
+      const clientErrors = inspectKexLog(exitCode !== 0);
+      if (exitCode !== 0 && clientErrors.length > 0) {
+        sendJson(ws, {
+          type: 'output',
+          data: `\r\n\x1b[31m${clientErrors.join('\r\n')}\x1b[0m\r\n`,
+        });
+      }
       const reason = signal ? `Beendet durch Signal ${signal}` : `Verbindung beendet (Exit-Code ${exitCode})`;
       sendJson(ws, { type: 'exit', code: exitCode, reason });
-      recordLog(exitCode, `Interaktive SSH-Sitzung beendet (${reason})`);
+      recordLog(exitCode, `Interaktive SSH-Sitzung beendet (${reason})`, clientErrors.join('\n'));
       cleanup();
       if (ws.readyState === WebSocket.OPEN) ws.close(1000, 'SSH exited');
     });

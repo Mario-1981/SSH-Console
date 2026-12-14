@@ -4,6 +4,7 @@ import {
   store,
   type ExecutionLog,
   type JumpHost,
+  type PostQuantumKexPolicy,
   type SshCommand,
   type UserCertificateBundle,
 } from './store.ts';
@@ -34,11 +35,13 @@ export interface BackgroundJob {
 
 export interface PreparedBackgroundTarget {
   server: {
+    id?: string;
     ipAddress: string;
     port: number;
     sshUser: string;
     label: string;
     ignoreHostKey: boolean;
+    postQuantumKex: PostQuantumKexPolicy;
     jumpHosts?: JumpHost[];
   };
   command: SshCommand;
@@ -211,8 +214,13 @@ class BackgroundJobManager {
                 passphrase: passSnapshot,
                 workflowVars: vars,
                 ignoreHostKey: server.ignoreHostKey,
+                postQuantumKex: server.postQuantumKex,
                 forceDryRun: dryRun,
               });
+
+              if (server.id && result.negotiatedKex) {
+                store.recordServerLastKex(server.id, result.negotiatedKex);
+              }
 
               const savedLog = store.addLog({
                 userId: params.userId,
@@ -232,6 +240,7 @@ class BackgroundJobManager {
                 stdout: result.stdout,
                 stderr: result.stderr,
                 durationMs: result.durationMs,
+                negotiatedKex: result.negotiatedKex,
               });
 
               orderedResults[idx] = savedLog;

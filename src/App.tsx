@@ -83,6 +83,7 @@ export default function App() {
     passkeyEnabled: false,
     passkeyEnforced: false,
     allowInsecureHostKey: false,
+    postQuantumKex: 'off',
     publicUrl: '',
     maxBackgroundJobs: 5,
   });
@@ -623,6 +624,7 @@ export default function App() {
                   isVisible={effectiveTab === 'shell'}
                   opensshAvailable={opensshAvailable}
                   allowInsecureHostKey={settings.allowInsecureHostKey}
+                  globalPostQuantumKex={settings.postQuantumKex ?? 'off'}
                   servers={servers}
                   certificates={certificates}
                   onNavigate={setActiveTab}
@@ -658,6 +660,7 @@ export default function App() {
                 servers={servers}
                 globalPingAllowed={settings.pingAllowed}
                 allowInsecureHostKey={settings.allowInsecureHostKey}
+                globalPostQuantumKex={settings.postQuantumKex ?? 'off'}
                 onUpdateSettings={setSettings}
                 onRefresh={async () => {
                   const res = await api.listServers();

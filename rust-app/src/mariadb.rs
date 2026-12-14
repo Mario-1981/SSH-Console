@@ -182,6 +182,9 @@ pub const ALL_TABLES: &[TableSpec] = &[
             ("notes", ColKind::Text),
             ("ping_enabled", ColKind::Int),
             ("ignore_host_key", ColKind::Int),
+            ("post_quantum_kex", ColKind::Text),
+            ("last_kex_algorithm", ColKind::Text),
+            ("last_kex_at", ColKind::Text),
             ("categories_json", ColKind::Text),
             ("jump_hosts_json", ColKind::Text),
             ("last_online_at", ColKind::Text),
@@ -270,6 +273,7 @@ pub const ALL_TABLES: &[TableSpec] = &[
             ("stdout", ColKind::Text),
             ("stderr", ColKind::Text),
             ("duration_ms", ColKind::Int),
+            ("negotiated_kex", ColKind::Text),
             ("executed_at", ColKind::Text),
         ],
     },
@@ -381,6 +385,9 @@ const MARIADB_DDL: &[&str] = &[
         `notes` LONGTEXT NOT NULL,
         `ping_enabled` TINYINT(1) NOT NULL DEFAULT 1,
         `ignore_host_key` TINYINT(1) NOT NULL DEFAULT 0,
+        `post_quantum_kex` VARCHAR(32) NOT NULL DEFAULT 'default',
+        `last_kex_algorithm` VARCHAR(128) NULL,
+        `last_kex_at` VARCHAR(64) NULL,
         `categories_json` LONGTEXT NOT NULL,
         `jump_hosts_json` LONGTEXT NOT NULL,
         `last_online_at` VARCHAR(64) NULL,
@@ -456,6 +463,7 @@ const MARIADB_DDL: &[&str] = &[
         `stdout` LONGTEXT NOT NULL,
         `stderr` LONGTEXT NOT NULL,
         `duration_ms` BIGINT NOT NULL,
+        `negotiated_kex` VARCHAR(128) NOT NULL DEFAULT '',
         `executed_at` VARCHAR(64) NOT NULL,
         KEY `idx_logs_user_executed` (`user_id`, `executed_at`),
         KEY `idx_logs_executed_at` (`executed_at`)
@@ -672,6 +680,38 @@ pub fn ensure_mariadb_schema(conn: &mut PooledConn) -> Result<(), String> {
             "UPDATE `user_servers` SET `jump_hosts_json` = '[]' WHERE `jump_hosts_json` IS NULL",
         )
         .map_err(|e| format!("MariaDB-Migration (jump_hosts_json Backfill) fehlgeschlagen: {e}"))?;
+    }
+    let has_pq_col = conn
+        .query_first::<String, _>(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_servers' AND COLUMN_NAME = 'post_quantum_kex'",
+        )
+        .map_err(|e| format!("MariaDB-Spaltenprüfung fehlgeschlagen: {e}"))?
+        .is_some();
+    if !has_pq_col {
+        conn.query_drop("ALTER TABLE `user_servers` ADD COLUMN `post_quantum_kex` VARCHAR(32) NOT NULL DEFAULT 'default'")
+            .map_err(|e| format!("MariaDB-Migration (post_quantum_kex) fehlgeschlagen: {e}"))?;
+    }
+    let has_last_kex_col = conn
+        .query_first::<String, _>(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_servers' AND COLUMN_NAME = 'last_kex_algorithm'",
+        )
+        .map_err(|e| format!("MariaDB-Spaltenprüfung fehlgeschlagen: {e}"))?
+        .is_some();
+    if !has_last_kex_col {
+        conn.query_drop("ALTER TABLE `user_servers` ADD COLUMN `last_kex_algorithm` VARCHAR(128) NULL")
+            .map_err(|e| format!("MariaDB-Migration (last_kex_algorithm) fehlgeschlagen: {e}"))?;
+        conn.query_drop("ALTER TABLE `user_servers` ADD COLUMN `last_kex_at` VARCHAR(64) NULL")
+            .map_err(|e| format!("MariaDB-Migration (last_kex_at) fehlgeschlagen: {e}"))?;
+    }
+    let has_log_kex_col = conn
+        .query_first::<String, _>(
+            "SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'execution_logs' AND COLUMN_NAME = 'negotiated_kex'",
+        )
+        .map_err(|e| format!("MariaDB-Spaltenprüfung fehlgeschlagen: {e}"))?
+        .is_some();
+    if !has_log_kex_col {
+        conn.query_drop("ALTER TABLE `execution_logs` ADD COLUMN `negotiated_kex` VARCHAR(128) NOT NULL DEFAULT ''")
+            .map_err(|e| format!("MariaDB-Migration (negotiated_kex) fehlgeschlagen: {e}"))?;
     }
     Ok(())
 }

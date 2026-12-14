@@ -1,7 +1,7 @@
 import React, { useMemo, useState } from 'react';
-import { Search, ChevronDown, ChevronRight, History, RefreshCw, Users, User as UserIcon } from 'lucide-react';
+import { Search, ChevronDown, ChevronRight, History, RefreshCw, Users, User as UserIcon, Atom } from 'lucide-react';
 import { useI18n } from '../i18n';
-import type { ExecutionLog, User } from '../types';
+import { isPostQuantumKexAlgorithm, type ExecutionLog, type User } from '../types';
 import { SearchableSelect } from './SearchableSelect';
 
 interface AuditLogViewProps {
@@ -83,7 +83,8 @@ export function AuditLogView({ currentUser, users, logs, onRefresh }: AuditLogVi
         log.commandName.toLowerCase().includes(q) ||
         log.commandText.toLowerCase().includes(q) ||
         (isAdmin && log.username.toLowerCase().includes(q)) ||
-        log.certificateKeyId.toLowerCase().includes(q)
+        log.certificateKeyId.toLowerCase().includes(q) ||
+        (log.negotiatedKex ? log.negotiatedKex.toLowerCase().includes(q) : false)
       );
     });
   }, [userScopedLogs, search, statusFilter, isAdmin]);
@@ -280,7 +281,34 @@ export function AuditLogView({ currentUser, users, logs, onRefresh }: AuditLogVi
                           {formatDateTime(log.executedAt, { seconds: true })}
                         </td>
                         <td className="py-3 px-4 font-mono text-xs text-slate-900 dark:text-slate-100 tabular-nums whitespace-nowrap">
-                          {log.sshUser}@{log.targetIp}:{log.targetPort}
+                          <div className="flex items-center gap-2">
+                            <span>
+                              {log.sshUser}@{log.targetIp}:{log.targetPort}
+                            </span>
+                            {log.negotiatedKex &&
+                              (isPostQuantumKexAlgorithm(log.negotiatedKex) ? (
+                                <span
+                                  title={tr(
+                                    `Post-Quantum-KEX aktiv: ${log.negotiatedKex}`,
+                                    `Post-Quantum KEX active: ${log.negotiatedKex}`
+                                  )}
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800/70 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 text-[10px] font-medium"
+                                >
+                                  <Atom className="w-2.5 h-2.5 shrink-0" />
+                                  PQ
+                                </span>
+                              ) : (
+                                <span
+                                  title={tr(
+                                    `Klassischer SSH-KEX: ${log.negotiatedKex}`,
+                                    `Classical SSH KEX: ${log.negotiatedKex}`
+                                  )}
+                                  className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-200 dark:border-amber-800/70 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-[10px] font-medium"
+                                >
+                                  {tr('Klassisch', 'Classical')}
+                                </span>
+                              ))}
+                          </div>
                         </td>
                         <td className="py-3 px-4 text-slate-900 dark:text-slate-100 font-medium whitespace-nowrap">
                           {log.commandName}
@@ -310,8 +338,23 @@ export function AuditLogView({ currentUser, users, logs, onRefresh }: AuditLogVi
                         <tr className="bg-slate-50 dark:bg-slate-800/60">
                           <td colSpan={7} className="p-5">
                             <div className="rounded-md bg-[#0B1120] text-slate-100 p-4 font-mono text-xs space-y-3 overflow-x-auto">
-                              <div className="text-slate-400 border-b border-slate-800 pb-2">
-                                $ {log.sshInvocation}
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 border-b border-slate-800 pb-2">
+                                <span className="break-all">$ {log.sshInvocation}</span>
+                                {log.negotiatedKex &&
+                                  (isPostQuantumKexAlgorithm(log.negotiatedKex) ? (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-700/70 bg-emerald-950/80 text-emerald-300 text-[11px] shrink-0">
+                                      <Atom className="w-3 h-3 shrink-0" />
+                                      <span>
+                                        {tr('PQ aktiv', 'PQ active')} · {log.negotiatedKex}
+                                      </span>
+                                    </span>
+                                  ) : (
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-700/70 bg-amber-950/70 text-amber-300 text-[11px] shrink-0">
+                                      <span>
+                                        {tr('Klassischer KEX', 'Classical KEX')} · {log.negotiatedKex}
+                                      </span>
+                                    </span>
+                                  ))}
                               </div>
                               {log.stdout && (
                                 <pre className="text-slate-200 whitespace-pre-wrap break-words">

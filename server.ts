@@ -29,6 +29,8 @@ import {
 import {
   executeSshCommand,
   findOpenSshBinary,
+  getOpenSshPqCapabilities,
+  resolveEffectivePostQuantumKex,
   validateSshUsername,
   validateTargetIp,
 } from './server/sshRunner.ts';
@@ -38,6 +40,8 @@ import {
   hasJumpHosts,
   normalizeGroupCaAssignments,
   normalizeJumpHosts,
+  normalizePostQuantumKexPolicy,
+  normalizeServerPostQuantumKex,
   store,
   verifyPassword,
   type CertificateAutoRenewConfig,
@@ -45,6 +49,8 @@ import {
   type GroupCaAssignment,
   type JumpHost,
   type PermissionKey,
+  type PostQuantumKexPolicy,
+  type ServerPostQuantumKex,
   type StoredApiKey,
   type StoredCertificateAuthority,
   type StoredUser,
@@ -247,6 +253,7 @@ function serializePublicSettings() {
     passkeyEnabled: s.passkeyEnabled,
     passkeyEnforced: s.passkeyEnforced,
     allowInsecureHostKey: s.allowInsecureHostKey,
+    postQuantumKex: normalizePostQuantumKexPolicy(s.postQuantumKex),
     publicUrl: s.publicUrl || '',
     maxBackgroundJobs: s.maxBackgroundJobs ?? 5,
   };
@@ -254,6 +261,7 @@ function serializePublicSettings() {
 
 function serializeAdminAuthSettings(req: Request) {
   const s = store.getSettings();
+  const caps = getOpenSshPqCapabilities();
   return {
     ssoEnabled: s.ssoEnabled,
     ssoProviderName: s.ssoProviderName || 'SSO',
@@ -273,6 +281,12 @@ function serializeAdminAuthSettings(req: Request) {
     passkeyEnabled: s.passkeyEnabled,
     passkeyEnforced: s.passkeyEnforced,
     allowInsecureHostKey: s.allowInsecureHostKey,
+    postQuantumKex: normalizePostQuantumKexPolicy(s.postQuantumKex),
+    sshCapabilities: {
+      sshAvailable: caps.sshAvailable,
+      sshVersion: caps.sshVersion,
+      supportedPqKex: caps.supportedPqKex,
+    },
     publicUrl: s.publicUrl || '',
     callbackUrl: getSsoCallbackUrl(req),
   };
@@ -1677,6 +1691,19 @@ async function startServer() {
           typeof body.passkeyEnforced === 'boolean' ? body.passkeyEnforced : undefined,
         allowInsecureHostKey:
           typeof body.allowInsecureHostKey === 'boolean' ? body.allowInsecureHostKey : undefined,
+        postQuantumKex: (() => {
+          if (body.postQuantumKex === undefined) return undefined;
+          if (
+            body.postQuantumKex !== 'off' &&
+            body.postQuantumKex !== 'preferred' &&
+            body.postQuantumKex !== 'strict'
+          ) {
+            throw new Error(
+              'Ungültiger Wert für Post-Quantum-Verschlüsselung (erlaubt: off, preferred, strict).'
+            );
+          }
+          return body.postQuantumKex as PostQuantumKexPolicy;
+        })(),
         publicUrl: typeof body.publicUrl === 'string' ? body.publicUrl : undefined,
       });
 
@@ -2011,6 +2038,7 @@ async function startServer() {
         jumpHosts,
         pingEnabled,
         ignoreHostKey,
+        postQuantumKex,
         sharedWithAll,
         sharedWithUserIds,
       } = req.body ?? {};
@@ -2052,6 +2080,18 @@ async function startServer() {
         });
         return;
       }
+      if (
+        postQuantumKex !== undefined &&
+        postQuantumKex !== 'default' &&
+        postQuantumKex !== 'off' &&
+        postQuantumKex !== 'preferred' &&
+        postQuantumKex !== 'strict'
+      ) {
+        res.status(400).json({
+          error: 'Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).',
+        });
+        return;
+      }
       const canShare = store.hasPermission(req.user!, 'shareResources');
       const server = store.createServer({
         userId: req.user!.id,
@@ -2068,6 +2108,7 @@ async function startServer() {
         pingEnabled:
           cleanJumpHosts.length > 0 ? false : pingEnabled !== undefined ? Boolean(pingEnabled) : true,
         ignoreHostKey: Boolean(ignoreHostKey),
+        postQuantumKex: normalizeServerPostQuantumKex(postQuantumKex),
         sharedWithAll: canShare ? Boolean(sharedWithAll) : false,
         sharedWithUserIds: canShare && Array.isArray(sharedWithUserIds) ? sharedWithUserIds : [],
       });
@@ -2187,6 +2228,7 @@ async function startServer() {
       serverIds,
       pingEnabled,
       ignoreHostKey,
+      postQuantumKex,
       categoriesAction,
       categories,
       sharing,
@@ -2220,15 +2262,29 @@ async function startServer() {
       });
       return;
     }
+    const validPq =
+      postQuantumKex === 'default' ||
+      postQuantumKex === 'off' ||
+      postQuantumKex === 'preferred' ||
+      postQuantumKex === 'strict'
+        ? (postQuantumKex as ServerPostQuantumKex)
+        : undefined;
+    if (postQuantumKex !== undefined && !validPq) {
+      res.status(400).json({
+        error: 'Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).',
+      });
+      return;
+    }
     const hasPing = typeof pingEnabled === 'boolean';
     const hasHostKey = typeof ignoreHostKey === 'boolean';
+    const hasPq = validPq !== undefined;
     const hasCategories = validCatAction !== undefined;
     const hasSharing = sharing !== undefined && typeof sharing === 'object' && sharing !== null;
-    if (!hasPing && !hasHostKey && !hasCategories && !hasSharing) {
+    if (!hasPing && !hasHostKey && !hasPq && !hasCategories && !hasSharing) {
       res.status(400).json({ error: 'Bitte wählen Sie mindestens eine zu ändernde Einstellung aus.' });
       return;
     }
-    if ((hasPing || hasHostKey || hasCategories) && !store.hasPermission(req.user!, 'manageOwnServers')) {
+    if ((hasPing || hasHostKey || hasPq || hasCategories) && !store.hasPermission(req.user!, 'manageOwnServers')) {
       res.status(403).json({ error: PERMISSION_DENIED_MESSAGES.manageOwnServers });
       return;
     }
@@ -2240,6 +2296,7 @@ async function startServer() {
         isAdmin: canShare,
         pingEnabled: hasPing ? pingEnabled : undefined,
         ignoreHostKey: hasHostKey ? ignoreHostKey : undefined,
+        postQuantumKex: hasPq ? validPq : undefined,
         categoriesAction: validCatAction,
         categories: hasCategories && Array.isArray(categories) ? categories : [],
         sharing: hasSharing
@@ -2280,6 +2337,7 @@ async function startServer() {
         jumpHosts,
         pingEnabled,
         ignoreHostKey,
+        postQuantumKex,
       } = req.body ?? {};
       if (ipAddress !== undefined && (typeof ipAddress !== 'string' || !validateTargetIp(ipAddress))) {
         res.status(400).json({ error: 'Bitte geben Sie eine gültige IPv4- oder IPv6-Adresse an.' });
@@ -2338,6 +2396,18 @@ async function startServer() {
           return;
         }
       }
+      if (
+        postQuantumKex !== undefined &&
+        postQuantumKex !== 'default' &&
+        postQuantumKex !== 'off' &&
+        postQuantumKex !== 'preferred' &&
+        postQuantumKex !== 'strict'
+      ) {
+        res.status(400).json({
+          error: 'Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).',
+        });
+        return;
+      }
       try {
         const updated = store.updateServer(req.params.id, req.user!.id, {
           label: typeof label === 'string' ? label : undefined,
@@ -2351,6 +2421,10 @@ async function startServer() {
           jumpHosts: cleanJumpHosts,
           pingEnabled: typeof pingEnabled === 'boolean' ? pingEnabled : undefined,
           ignoreHostKey: typeof ignoreHostKey === 'boolean' ? ignoreHostKey : undefined,
+          postQuantumKex:
+            postQuantumKex !== undefined
+              ? (postQuantumKex as ServerPostQuantumKex)
+              : undefined,
         });
         if (hasJumpHosts(updated)) {
           pingMonitor.clearServerStatus(updated.id);
@@ -4494,13 +4568,17 @@ async function startServer() {
       return;
     }
 
-    const allowInsecureHostKey = store.getSettings().allowInsecureHostKey;
+    const currentSettings = store.getSettings();
+    const allowInsecureHostKey = currentSettings.allowInsecureHostKey;
+    const globalPqPolicy = normalizePostQuantumKexPolicy(currentSettings.postQuantumKex);
     const resolvedTargets: Array<{
+      serverId?: string;
       ipAddress: string;
       port: number;
       sshUser: string;
       label: string;
       ignoreHostKey: boolean;
+      postQuantumKex: PostQuantumKexPolicy;
       jumpHosts: JumpHost[];
     }> = [];
     for (const t of targets) {
@@ -4511,11 +4589,13 @@ async function startServer() {
           return;
         }
         resolvedTargets.push({
+          serverId: srv.id,
           ipAddress: srv.ipAddress,
           port: srv.port,
           sshUser: srv.sshUser,
           label: srv.label,
           ignoreHostKey: allowInsecureHostKey && Boolean(srv.ignoreHostKey),
+          postQuantumKex: resolveEffectivePostQuantumKex(globalPqPolicy, srv.postQuantumKex),
           jumpHosts: Array.isArray(srv.jumpHosts) ? srv.jumpHosts : [],
         });
       } else {
@@ -4548,6 +4628,10 @@ async function startServer() {
           sshUser,
           label: ip,
           ignoreHostKey: allowInsecureHostKey && Boolean(t?.ignoreHostKey),
+          postQuantumKex: resolveEffectivePostQuantumKex(
+            globalPqPolicy,
+            normalizeServerPostQuantumKex(t?.postQuantumKex)
+          ),
           jumpHosts: targetJumpHosts,
         });
       }
@@ -4569,8 +4653,13 @@ async function startServer() {
           passphrase: suppliedPassphrase,
           workflowVars: sanitizedVars.vars,
           ignoreHostKey: target.ignoreHostKey,
+          postQuantumKex: target.postQuantumKex,
           forceDryRun: Boolean(dryRun),
         });
+
+        if (target.serverId && result.negotiatedKex) {
+          store.recordServerLastKex(target.serverId, result.negotiatedKex);
+        }
 
         return store.addLog({
           userId: req.user!.id,
@@ -4590,6 +4679,7 @@ async function startServer() {
           stdout: result.stdout,
           stderr: result.stderr,
           durationMs: result.durationMs,
+          negotiatedKex: result.negotiatedKex,
         });
       }
     );
@@ -4696,14 +4786,18 @@ async function startServer() {
       return;
     }
 
-    const allowInsecureHostKey = store.getSettings().allowInsecureHostKey;
+    const batchSettings = store.getSettings();
+    const allowInsecureHostKey = batchSettings.allowInsecureHostKey;
+    const globalPqPolicy = normalizePostQuantumKexPolicy(batchSettings.postQuantumKex);
     const resolvedJobs: Array<{
       server: {
+        id: string;
         ipAddress: string;
         port: number;
         sshUser: string;
         label: string;
         ignoreHostKey: boolean;
+        postQuantumKex: PostQuantumKexPolicy;
         jumpHosts: JumpHost[];
       };
       command: NonNullable<ReturnType<typeof store.getCommand>>;
@@ -4743,11 +4837,13 @@ async function startServer() {
       }
       resolvedJobs.push({
         server: {
+          id: srv.id,
           ipAddress: srv.ipAddress,
           port: srv.port,
           sshUser: srv.sshUser,
           label: srv.label,
           ignoreHostKey: allowInsecureHostKey && Boolean(srv.ignoreHostKey),
+          postQuantumKex: resolveEffectivePostQuantumKex(globalPqPolicy, srv.postQuantumKex),
           jumpHosts: Array.isArray(srv.jumpHosts) ? srv.jumpHosts : [],
         },
         command: cmd,
@@ -4771,8 +4867,13 @@ async function startServer() {
           passphrase: suppliedPassphrase,
           workflowVars: vars,
           ignoreHostKey: server.ignoreHostKey,
+          postQuantumKex: server.postQuantumKex,
           forceDryRun: Boolean(dryRun),
         });
+
+        if (server.id && result.negotiatedKex) {
+          store.recordServerLastKex(server.id, result.negotiatedKex);
+        }
 
         return store.addLog({
           userId: req.user!.id,
@@ -4792,6 +4893,7 @@ async function startServer() {
           stdout: result.stdout,
           stderr: result.stderr,
           durationMs: result.durationMs,
+          negotiatedKex: result.negotiatedKex,
         });
       }
     );
@@ -4834,14 +4936,18 @@ async function startServer() {
       return;
     }
 
-    const allowInsecureHostKey = store.getSettings().allowInsecureHostKey;
+    const asyncSettings = store.getSettings();
+    const allowInsecureHostKey = asyncSettings.allowInsecureHostKey;
+    const globalPqPolicy = normalizePostQuantumKexPolicy(asyncSettings.postQuantumKex);
     const resolvedJobs: Array<{
       server: {
+        id: string;
         ipAddress: string;
         port: number;
         sshUser: string;
         label: string;
         ignoreHostKey: boolean;
+        postQuantumKex: PostQuantumKexPolicy;
         jumpHosts: JumpHost[];
       };
       command: NonNullable<ReturnType<typeof store.getCommand>>;
@@ -4881,11 +4987,13 @@ async function startServer() {
       }
       resolvedJobs.push({
         server: {
+          id: srv.id,
           ipAddress: srv.ipAddress,
           port: srv.port,
           sshUser: srv.sshUser,
           label: srv.label,
           ignoreHostKey: allowInsecureHostKey && Boolean(srv.ignoreHostKey),
+          postQuantumKex: resolveEffectivePostQuantumKex(globalPqPolicy, srv.postQuantumKex),
           jumpHosts: Array.isArray(srv.jumpHosts) ? srv.jumpHosts : [],
         },
         command: cmd,
@@ -4988,8 +5096,19 @@ async function startServer() {
     requireSecurityCompliant,
     requirePermission('useSshShell'),
     (req: AuthedRequest, res) => {
-    const { serverId, ipAddress, port, sshUser, jumpHosts, certificateId, passphrase, ignoreHostKey, cols, rows } =
-      req.body ?? {};
+    const {
+      serverId,
+      ipAddress,
+      port,
+      sshUser,
+      jumpHosts,
+      certificateId,
+      passphrase,
+      ignoreHostKey,
+      postQuantumKex,
+      cols,
+      rows,
+    } = req.body ?? {};
     if (typeof certificateId !== 'string' || !certificateId.trim()) {
       res.status(400).json({ error: 'Bitte ein SSH-Zertifikatspaket auswählen.' });
       return;
@@ -5001,12 +5120,16 @@ async function startServer() {
     }
     const suppliedPassphrase = typeof passphrase === 'string' && passphrase.length > 0 ? passphrase : undefined;
 
-    const allowInsecureHostKey = store.getSettings().allowInsecureHostKey;
+    const shellSettings = store.getSettings();
+    const allowInsecureHostKey = shellSettings.allowInsecureHostKey;
+    const globalPqPolicy = normalizePostQuantumKexPolicy(shellSettings.postQuantumKex);
+    let targetServerId: string | undefined;
     let targetIp = '';
     let targetPort = 22;
     let targetSshUser = req.user!.defaultSshUser || 'root';
     let serverLabel = '';
     let targetIgnoreHostKey = false;
+    let targetPostQuantumKex: PostQuantumKexPolicy = globalPqPolicy;
     let targetJumpHosts: JumpHost[] = [];
 
     if (typeof serverId === 'string' && serverId.trim()) {
@@ -5015,11 +5138,13 @@ async function startServer() {
         res.status(400).json({ error: 'Ausgewählter Server nicht gefunden oder keine Berechtigung.' });
         return;
       }
+      targetServerId = server.id;
       targetIp = server.ipAddress;
       targetPort = server.port;
       targetSshUser = server.sshUser;
       serverLabel = server.label;
       targetIgnoreHostKey = allowInsecureHostKey && Boolean(server.ignoreHostKey);
+      targetPostQuantumKex = resolveEffectivePostQuantumKex(globalPqPolicy, server.postQuantumKex);
       targetJumpHosts = Array.isArray(server.jumpHosts) ? server.jumpHosts : [];
       if (typeof sshUser === 'string' && sshUser.trim()) {
         if (!validateSshUsername(sshUser)) {
@@ -5073,11 +5198,16 @@ async function startServer() {
         return;
       }
       targetIgnoreHostKey = allowInsecureHostKey && Boolean(ignoreHostKey);
+      targetPostQuantumKex = resolveEffectivePostQuantumKex(
+        globalPqPolicy,
+        normalizeServerPostQuantumKex(postQuantumKex)
+      );
     }
 
     const ticket = issueShellTicket({
       userId: req.user!.id,
       username: req.user!.username,
+      serverId: targetServerId,
       serverLabel,
       ipAddress: targetIp,
       port: targetPort,
@@ -5086,6 +5216,7 @@ async function startServer() {
       certificateId: certificate.id,
       passphrase: suppliedPassphrase,
       ignoreHostKey: targetIgnoreHostKey,
+      postQuantumKex: targetPostQuantumKex,
       cols: Number(cols) || 100,
       rows: Number(rows) || 30,
     });
@@ -5097,6 +5228,7 @@ async function startServer() {
       sshUser: targetSshUser,
       serverLabel,
       jumpHosts: targetJumpHosts,
+      postQuantumKex: targetPostQuantumKex,
       certificateName: certificate.name,
       opensshAvailable: Boolean(findOpenSshBinary()),
     });

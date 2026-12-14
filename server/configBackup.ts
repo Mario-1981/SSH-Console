@@ -294,6 +294,7 @@ export interface PortableUserExportServer {
   jumpHosts: PortableUserExportJumpHost[];
   pingEnabled: boolean;
   ignoreHostKey: boolean;
+  postQuantumKex?: 'default' | 'off' | 'preferred' | 'strict';
 }
 
 export interface PortableUserExportCommand {

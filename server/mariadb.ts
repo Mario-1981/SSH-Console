@@ -325,6 +325,9 @@ const MARIADB_SCHEMA_STATEMENTS: string[] = [
     \`notes\` LONGTEXT NOT NULL,
     \`ping_enabled\` TINYINT(1) NOT NULL DEFAULT 1,
     \`ignore_host_key\` TINYINT(1) NOT NULL DEFAULT 0,
+    \`post_quantum_kex\` VARCHAR(32) NOT NULL DEFAULT 'default',
+    \`last_kex_algorithm\` VARCHAR(128) NULL,
+    \`last_kex_at\` VARCHAR(64) NULL,
     \`categories_json\` LONGTEXT NOT NULL,
     \`jump_hosts_json\` LONGTEXT NOT NULL,
     \`last_online_at\` VARCHAR(64) NULL,
@@ -404,6 +407,7 @@ const MARIADB_SCHEMA_STATEMENTS: string[] = [
     \`stdout\` LONGTEXT NOT NULL,
     \`stderr\` LONGTEXT NOT NULL,
     \`duration_ms\` BIGINT NOT NULL,
+    \`negotiated_kex\` VARCHAR(128) NOT NULL DEFAULT '',
     \`executed_at\` VARCHAR(64) NOT NULL,
     KEY \`idx_logs_user_executed\` (\`user_id\`, \`executed_at\`),
     KEY \`idx_logs_executed_at\` (\`executed_at\`)
@@ -435,6 +439,29 @@ export async function ensureMariaDbSchema(conn: PoolConnection): Promise<void> {
     await conn.query(`ALTER TABLE \`user_servers\` ADD COLUMN \`jump_hosts_json\` LONGTEXT NULL`);
     await conn.query(
       `UPDATE \`user_servers\` SET \`jump_hosts_json\` = '[]' WHERE \`jump_hosts_json\` IS NULL`
+    );
+  }
+  const [pqCols] = await conn.query<RowDataPacket[]>(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_servers' AND COLUMN_NAME = 'post_quantum_kex'`
+  );
+  if (pqCols.length === 0) {
+    await conn.query(
+      `ALTER TABLE \`user_servers\` ADD COLUMN \`post_quantum_kex\` VARCHAR(32) NOT NULL DEFAULT 'default'`
+    );
+  }
+  const [lastKexCols] = await conn.query<RowDataPacket[]>(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'user_servers' AND COLUMN_NAME = 'last_kex_algorithm'`
+  );
+  if (lastKexCols.length === 0) {
+    await conn.query(`ALTER TABLE \`user_servers\` ADD COLUMN \`last_kex_algorithm\` VARCHAR(128) NULL`);
+    await conn.query(`ALTER TABLE \`user_servers\` ADD COLUMN \`last_kex_at\` VARCHAR(64) NULL`);
+  }
+  const [logKexCols] = await conn.query<RowDataPacket[]>(
+    `SELECT COLUMN_NAME FROM information_schema.COLUMNS WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'execution_logs' AND COLUMN_NAME = 'negotiated_kex'`
+  );
+  if (logKexCols.length === 0) {
+    await conn.query(
+      `ALTER TABLE \`execution_logs\` ADD COLUMN \`negotiated_kex\` VARCHAR(128) NOT NULL DEFAULT ''`
     );
   }
 }
@@ -555,6 +582,7 @@ function serializeSettingsRows(settings: AppSettings): Array<[string, string]> {
     ['passkey_enabled', settings.passkeyEnabled ? '1' : '0'],
     ['passkey_enforced', settings.passkeyEnforced ? '1' : '0'],
     ['allow_insecure_host_key', settings.allowInsecureHostKey ? '1' : '0'],
+    ['post_quantum_kex', settings.postQuantumKex || 'off'],
     ['public_url', settings.publicUrl],
     ['max_background_jobs', String(settings.maxBackgroundJobs)],
   ];
@@ -609,6 +637,10 @@ function deserializeSettingsRows(rows: RowDataPacket[], defaults: AppSettings): 
     passkeyEnabled: boolVal('passkey_enabled', defaults.passkeyEnabled),
     passkeyEnforced: boolVal('passkey_enforced', defaults.passkeyEnforced),
     allowInsecureHostKey: boolVal('allow_insecure_host_key', defaults.allowInsecureHostKey),
+    postQuantumKex: (() => {
+      const v = map.get('post_quantum_kex');
+      return v === 'strict' || v === 'preferred' || v === 'off' ? v : defaults.postQuantumKex;
+    })(),
     publicUrl: map.get('public_url') || '',
     maxBackgroundJobs: intVal('max_background_jobs', defaults.maxBackgroundJobs),
   };
@@ -834,6 +866,9 @@ export async function writeSchemaToMariaDb(
           'notes',
           'ping_enabled',
           'ignore_host_key',
+          'post_quantum_kex',
+          'last_kex_algorithm',
+          'last_kex_at',
           'categories_json',
           'jump_hosts_json',
           'last_online_at',
@@ -856,6 +891,9 @@ export async function writeSchemaToMariaDb(
             s.notes,
             jumpHosts.length > 0 ? 0 : s.pingEnabled ? 1 : 0,
             s.ignoreHostKey ? 1 : 0,
+            s.postQuantumKex || 'default',
+            s.lastKexAlgorithm ?? null,
+            s.lastKexAt ?? null,
             JSON.stringify(s.categories ?? []),
             JSON.stringify(jumpHosts),
             jumpHosts.length > 0 ? null : s.lastOnlineAt ?? null,
@@ -993,6 +1031,7 @@ export async function writeSchemaToMariaDb(
           'stdout',
           'stderr',
           'duration_ms',
+          'negotiated_kex',
           'executed_at',
         ],
         schema.logs.map((l) => [
@@ -1014,6 +1053,7 @@ export async function writeSchemaToMariaDb(
           l.stdout,
           l.stderr,
           l.durationMs,
+          l.negotiatedKex || '',
           l.executedAt,
         ])
       );
@@ -1195,6 +1235,14 @@ export async function readSchemaFromMariaDb(
         jumpHosts: Array.isArray(jumpHosts) ? jumpHosts : [],
         pingEnabled: Array.isArray(jumpHosts) && jumpHosts.length > 0 ? false : Boolean(r.ping_enabled),
         ignoreHostKey: Boolean(r.ignore_host_key),
+        postQuantumKex:
+          r.post_quantum_kex === 'strict' ||
+          r.post_quantum_kex === 'preferred' ||
+          r.post_quantum_kex === 'off'
+            ? r.post_quantum_kex
+            : 'default',
+        lastKexAlgorithm: r.last_kex_algorithm ? String(r.last_kex_algorithm) : null,
+        lastKexAt: r.last_kex_at ? String(r.last_kex_at) : null,
         lastOnlineAt:
           Array.isArray(jumpHosts) && jumpHosts.length > 0
             ? null
@@ -1271,6 +1319,7 @@ export async function readSchemaFromMariaDb(
       stdout: String(r.stdout ?? ''),
       stderr: String(r.stderr ?? ''),
       durationMs: Number(r.duration_ms) || 0,
+      negotiatedKex: r.negotiated_kex ? String(r.negotiated_kex) : undefined,
       executedAt: String(r.executed_at),
     }));
 

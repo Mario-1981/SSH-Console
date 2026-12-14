@@ -117,4 +117,20 @@ Administrators can independently **enable** and optionally **enforce** Passkeys:
 
 ---
 
+## Post-Quantum Encryption (SSH Key Exchange / KEX)
+
+Under **Admin → Authentication & SSO**, administrators can configure a global policy for **Post-Quantum Hybrid Key Exchange (KEX)** to protect SSH traffic against Harvest-Now-Decrypt-Later attacks:
+
+- **Off (OpenSSH Default)**: No global `KexAlgorithms` option is forced; users may still opt in per server or in the SSH Shell.
+- **Preferred (Hybrid PQ + Fallback)**: Prefers quantum-safe hybrid KEX algorithms (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) and automatically falls back to classical algorithms (`curve25519-sha256`, `diffie-hellman-group16/18-sha512`) for legacy targets. Can be overridden per server or via bulk settings.
+- **Strict (Post-Quantum Only)**: Allows exclusively post-quantum hybrid KEX across all servers, ad-hoc IPs, and every hop in **ProxyJump chains**. Globally binding — cannot be weakened per server.
+
+Both backends dynamically probe `ssh -Q kex` on the host to intersect configured policies with locally supported OpenSSH algorithms (the Alpine 3.24 Docker image ships OpenSSH 9.9+ with full `mlkem768x25519-sha256` support).
+
+### Do OpenSSH Certificates & Principals work?
+
+**Yes — without any restriction.** All CA-signed OpenSSH user certificates (`*-cert.pub`), **Principals (`-n`)**, validity windows (`-V`), and automatic re-certification work 100% unchanged over Post-Quantum KEX connections. Key exchange (transport encryption) and user certificate authentication are independent SSH protocol layers; certificate signatures remain classical (Ed25519/ECDSA/RSA) per current OpenSSH standards.
+
+---
+
 Next: **[Dashboard, Auto-Ping & BMC](./dashboard-ping-bmc.html)**

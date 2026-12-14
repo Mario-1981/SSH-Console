@@ -1,9 +1,16 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { decryptSecret, type JumpHost, type SshCommand, type UserCertificateBundle } from './store.ts';
+import {
+  decryptSecret,
+  type JumpHost,
+  type PostQuantumKexPolicy,
+  type ServerPostQuantumKex,
+  type SshCommand,
+  type UserCertificateBundle,
+} from './store.ts';
 import { getUserKnownHostsPath } from './knownHosts.ts';
 import {
   executeWorkflowEngine,
@@ -25,6 +32,183 @@ export function findOpenSshBinary(): string | null {
   }
   cachedSshBinary = null;
   return null;
+}
+
+const PREFERRED_PQ_KEX_ALGORITHMS = [
+  'mlkem768x25519-sha256',
+  'sntrup761x25519-sha512',
+  'sntrup761x25519-sha512@openssh.com',
+] as const;
+
+const CLASSICAL_FALLBACK_KEX_ALGORITHMS = [
+  'curve25519-sha256',
+  'curve25519-sha256@libssh.org',
+  'diffie-hellman-group16-sha512',
+  'diffie-hellman-group18-sha512',
+] as const;
+
+export interface OpenSshPqCapabilities {
+  sshAvailable: boolean;
+  sshVersion: string;
+  supportedPqKex: string[];
+  supportedClassicalFallback: string[];
+}
+
+let cachedPqCapabilities: OpenSshPqCapabilities | null = null;
+
+export function getOpenSshPqCapabilities(): OpenSshPqCapabilities {
+  if (cachedPqCapabilities) return cachedPqCapabilities;
+  const sshBinary = findOpenSshBinary();
+  if (!sshBinary) {
+    cachedPqCapabilities = {
+      sshAvailable: false,
+      sshVersion: '',
+      supportedPqKex: [],
+      supportedClassicalFallback: [],
+    };
+    return cachedPqCapabilities;
+  }
+
+  let sshVersion = '';
+  try {
+    // ssh -V writes to stderr in OpenSSH
+    const out = execFileSync(sshBinary, ['-V'], {
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    sshVersion = (out || '').trim().split(/\r?\n/)[0] || '';
+  } catch (err: unknown) {
+    const e = err as { stderr?: string | Buffer; stdout?: string | Buffer };
+    const combined = `${e.stderr?.toString() || ''}\n${e.stdout?.toString() || ''}`.trim();
+    sshVersion = combined.split(/\r?\n/)[0] || '';
+  }
+
+  let availableKex = new Set<string>();
+  try {
+    const out = execFileSync(sshBinary, ['-Q', 'kex'], {
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    availableKex = new Set(
+      out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+    );
+  } catch {
+    availableKex = new Set();
+  }
+
+  const supportedPqKex = PREFERRED_PQ_KEX_ALGORITHMS.filter((alg) => availableKex.has(alg));
+  const supportedClassicalFallback = CLASSICAL_FALLBACK_KEX_ALGORITHMS.filter((alg) =>
+    availableKex.has(alg)
+  );
+
+  cachedPqCapabilities = {
+    sshAvailable: true,
+    sshVersion,
+    supportedPqKex,
+    supportedClassicalFallback,
+  };
+  return cachedPqCapabilities;
+}
+
+export function resolveEffectivePostQuantumKex(
+  globalPolicy: PostQuantumKexPolicy,
+  targetOverride?: ServerPostQuantumKex | string | null
+): PostQuantumKexPolicy {
+  if (globalPolicy === 'strict') return 'strict';
+  if (targetOverride === 'strict' || targetOverride === 'preferred' || targetOverride === 'off') {
+    return targetOverride;
+  }
+  return globalPolicy;
+}
+
+export function resolveKexAlgorithmsOption(mode: PostQuantumKexPolicy): {
+  ok: true;
+  liveKexOption: string | null;
+  displayKexOption: string | null;
+} | {
+  ok: false;
+  error: string;
+} {
+  if (mode === 'off') {
+    return { ok: true, liveKexOption: null, displayKexOption: null };
+  }
+  const caps = getOpenSshPqCapabilities();
+  if (mode === 'strict') {
+    if (caps.sshAvailable && caps.supportedPqKex.length === 0) {
+      return {
+        ok: false,
+        error:
+          'Post-Quantum-KEX (Erzwungen) kann nicht verwendet werden: Der lokale OpenSSH-Client unterstützt keine Post-Quantum-Algorithmen (erforderlich: OpenSSH >= 8.5 für sntrup761 oder >= 9.9 für ML-KEM-768).',
+      };
+    }
+    const list =
+      caps.supportedPqKex.length > 0 ? caps.supportedPqKex : [...PREFERRED_PQ_KEX_ALGORITHMS];
+    const joined = list.join(',');
+    return {
+      ok: true,
+      liveKexOption: caps.sshAvailable ? joined : null,
+      displayKexOption: joined,
+    };
+  }
+  // preferred
+  if (caps.sshAvailable) {
+    if (caps.supportedPqKex.length === 0) {
+      return {
+        ok: true,
+        liveKexOption: null,
+        displayKexOption: null,
+      };
+    }
+    const combined = [...caps.supportedPqKex, ...caps.supportedClassicalFallback].join(',');
+    return { ok: true, liveKexOption: combined, displayKexOption: combined };
+  }
+  const previewList = [
+    ...PREFERRED_PQ_KEX_ALGORITHMS,
+    'curve25519-sha256',
+    'diffie-hellman-group16-sha512',
+  ].join(',');
+  return { ok: true, liveKexOption: null, displayKexOption: previewList };
+}
+
+export function isPostQuantumKexAlgorithm(alg?: string | null): boolean {
+  if (!alg || typeof alg !== 'string') return false;
+  const lower = alg.trim().toLowerCase();
+  return lower.startsWith('mlkem') || lower.startsWith('sntrup761');
+}
+
+const VALID_KEX_ALG_RE = /^[a-zA-Z0-9._@-]{3,80}$/;
+const KEX_ALGORITHM_LINE_RE = /^debug1:\s+kex:\s+algorithm:\s+([a-zA-Z0-9._@-]{3,80})\s*$/i;
+const SSH_DEBUG_LINE_RE = /^(?:debug[123]:|OpenSSH_)/;
+
+export function parseSshDebugLog(raw: string): {
+  negotiatedKex: string;
+  errorLines: string[];
+} {
+  if (!raw) return { negotiatedKex: '', errorLines: [] };
+  let negotiatedKex = '';
+  const errorLines: string[] = [];
+  for (const rawLine of raw.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const kexMatch = KEX_ALGORITHM_LINE_RE.exec(line);
+    if (kexMatch && VALID_KEX_ALG_RE.test(kexMatch[1])) {
+      negotiatedKex = kexMatch[1];
+      continue;
+    }
+    if (SSH_DEBUG_LINE_RE.test(line)) {
+      continue;
+    }
+    if (BENIGN_KNOWN_HOSTS_ADDED_RE.test(line)) {
+      continue;
+    }
+    errorLines.push(line);
+  }
+  return { negotiatedKex, errorLines };
 }
 
 export function validateTargetIp(ip: string): boolean {
@@ -88,6 +272,7 @@ export function writeEphemeralSshConfig(params: {
   certPath?: string;
   ignoreHostKey: boolean;
   knownHostsPath?: string;
+  kexAlgorithms?: string | null;
   batchMode?: boolean;
   useAskPass?: boolean;
   interactiveShell?: boolean;
@@ -100,6 +285,7 @@ export function writeEphemeralSshConfig(params: {
     '  IdentitiesOnly yes',
     '  PasswordAuthentication no',
     '  KbdInteractiveAuthentication no',
+    ...(params.kexAlgorithms ? [`  KexAlgorithms ${params.kexAlgorithms}`] : []),
     ...(params.ignoreHostKey
       ? ['  StrictHostKeyChecking no', '  UserKnownHostsFile /dev/null']
       : [
@@ -125,7 +311,7 @@ export function writeEphemeralSshConfig(params: {
 }
 
 function wipeAndRemoveDir(dir: string) {
-  for (const name of ['zertifikat', 'passphrase', 'askpass.sh', 'ssh_config']) {
+  for (const name of ['zertifikat', 'passphrase', 'askpass.sh', 'ssh_config', 'kex.log']) {
     try {
       const target = path.join(dir, name);
       if (fs.existsSync(target)) {
@@ -146,7 +332,7 @@ function wipeAndRemoveDir(dir: string) {
 const BENIGN_KNOWN_HOSTS_ADDED_RE =
   /^Warning:\s+Permanently added\s+'[^']+'(?:\s+\([^)]+\))?\s+to the list of known hosts\.$/i;
 
-function filterBenignSshStderr(stderr: string): string {
+export function filterBenignSshStderr(stderr: string): string {
   if (!stderr) return '';
   const kept = stderr
     .split(/\r?\n/)
@@ -162,6 +348,7 @@ export interface SshExecutionResult {
   stdout: string;
   stderr: string;
   durationMs: number;
+  negotiatedKex?: string;
 }
 
 function summarizeWorkflowSteps(steps: WorkflowStep[], indent = '  '): string[] {
@@ -214,6 +401,7 @@ export async function executeSshCommand(params: {
   passphrase?: string;
   workflowVars?: Record<string, string>;
   ignoreHostKey?: boolean;
+  postQuantumKex?: PostQuantumKexPolicy;
   forceDryRun?: boolean;
 }): Promise<SshExecutionResult> {
   const started = Date.now();
@@ -222,6 +410,12 @@ export async function executeSshCommand(params: {
   const isWorkflow = params.command.kind === 'workflow';
   const jumpHosts = Array.isArray(params.jumpHosts) ? params.jumpHosts : [];
   const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
+  const pqMode: PostQuantumKexPolicy = params.postQuantumKex || 'off';
+  const kexResolution = resolveKexAlgorithmsOption(pqMode);
+  const displayKexArgs =
+    kexResolution.ok && kexResolution.displayKexOption
+      ? ['-o', `KexAlgorithms=${kexResolution.displayKexOption}`]
+      : [];
   const displayHostKeyArgs = params.ignoreHostKey
     ? ['-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null']
     : ['-o', 'StrictHostKeyChecking=accept-new', '-o', 'UserKnownHostsFile=<known_hosts>'];
@@ -245,6 +439,7 @@ export async function executeSshCommand(params: {
     'PasswordAuthentication=no',
     '-o',
     'KbdInteractiveAuthentication=no',
+    ...displayKexArgs,
     ...displayHostKeyArgs,
     '-o',
     'ConnectTimeout=10',
@@ -254,6 +449,17 @@ export async function executeSshCommand(params: {
     '--',
     params.command.command,
   ].join(' ');
+
+  if (!kexResolution.ok) {
+    return {
+      mode: sshBinary && !params.forceDryRun ? 'openssh-live' : 'sandbox-dry-run',
+      sshInvocation: displayInvocation,
+      exitCode: 255,
+      stdout: '',
+      stderr: kexResolution.error,
+      durationMs: Date.now() - started,
+    };
+  }
 
   // Live OpenSSH execution when running on Debian Trixie / Linux host with openssh-client
   if (sshBinary && !params.forceDryRun) {
@@ -312,20 +518,28 @@ export async function executeSshCommand(params: {
             'HashKnownHosts=no',
           ];
 
+      const kexLogPath = path.join(tempDir, 'kex.log');
+      fs.writeFileSync(kexLogPath, '', { mode: 0o600 });
+      let lastNegotiatedKex = '';
+
       let baseArgs: string[];
       if (proxyJumpSpec) {
         // Ephemeral ssh_config (-F) is automatically forwarded by OpenSSH to every ProxyJump hop,
-        // ensuring IdentityFile, CertificateFile, known_hosts, and AskPass settings apply across all hops.
+        // ensuring IdentityFile, CertificateFile, KexAlgorithms (Post-Quantum), known_hosts, and AskPass settings apply across all hops.
         const sshConfigPath = writeEphemeralSshConfig({
           tempDir,
           privKeyPath,
           certPath: hasCert ? certPath : undefined,
           ignoreHostKey: Boolean(params.ignoreHostKey),
           knownHostsPath,
+          kexAlgorithms: kexResolution.liveKexOption,
           batchMode: !useAskPass,
           useAskPass,
         });
         baseArgs = [
+          '-v',
+          '-E',
+          kexLogPath,
           '-F',
           sshConfigPath,
           '-o',
@@ -337,6 +551,9 @@ export async function executeSshCommand(params: {
         ];
       } else {
         baseArgs = [
+          '-v',
+          '-E',
+          kexLogPath,
           '-i',
           privKeyPath,
           ...(hasCert ? ['-o', `CertificateFile=${certPath}`] : []),
@@ -349,6 +566,9 @@ export async function executeSshCommand(params: {
           'PasswordAuthentication=no',
           '-o',
           'KbdInteractiveAuthentication=no',
+          ...(kexResolution.liveKexOption
+            ? ['-o', `KexAlgorithms=${kexResolution.liveKexOption}`]
+            : []),
           ...liveHostKeyArgs,
           '-o',
           'ConnectTimeout=10',
@@ -361,6 +581,11 @@ export async function executeSshCommand(params: {
 
       const runSingleRemote = (remoteCommand: string, timeoutMs: number) =>
         new Promise<{ exitCode: number; stdout: string; stderr: string }>((resolve) => {
+          try {
+            fs.writeFileSync(kexLogPath, '', { mode: 0o600 });
+          } catch {
+            // ignore truncate error
+          }
           execFile(
             sshBinary,
             [...baseArgs, remoteCommand],
@@ -370,7 +595,25 @@ export async function executeSshCommand(params: {
               env: childEnv,
             },
             (error, stdout, stderr) => {
-              const cleanedStderr = filterBenignSshStderr(stderr.toString());
+              let kexErrorText = '';
+              try {
+                if (fs.existsSync(kexLogPath)) {
+                  const debugRaw = fs.readFileSync(kexLogPath, 'utf8');
+                  const parsedDebug = parseSshDebugLog(debugRaw);
+                  if (parsedDebug.negotiatedKex) {
+                    lastNegotiatedKex = parsedDebug.negotiatedKex;
+                  }
+                  if (parsedDebug.errorLines.length > 0) {
+                    kexErrorText = parsedDebug.errorLines.join('\n');
+                  }
+                }
+              } catch {
+                // ignore debug log read error
+              }
+              const rawCombinedStderr = [stderr.toString(), kexErrorText]
+                .filter((s) => s.trim().length > 0)
+                .join('\n');
+              const cleanedStderr = filterBenignSshStderr(rawCombinedStderr);
               if (!error) {
                 resolve({ exitCode: 0, stdout: stdout.toString(), stderr: cleanedStderr });
               } else {
@@ -425,6 +668,7 @@ export async function executeSshCommand(params: {
           stdout: wfRes.stdout,
           stderr: wfRes.stderr,
           durationMs: Date.now() - started,
+          negotiatedKex: lastNegotiatedKex || undefined,
         };
       }
 
@@ -437,6 +681,7 @@ export async function executeSshCommand(params: {
         stdout: execResult.stdout,
         stderr: execResult.stderr,
         durationMs: Date.now() - started,
+        negotiatedKex: lastNegotiatedKex || undefined,
       };
     } finally {
       wipeAndRemoveDir(tempDir);
@@ -483,6 +728,15 @@ export async function executeSshCommand(params: {
       : [
           `  · Anmeldemodus: Klassische Public-Key-Authentifizierung (authorized_keys, ohne zertifikat-cert.pub)`,
         ]),
+    ...(pqMode !== 'off'
+      ? [
+          `  · Post-Quantum-KEX: ${
+            pqMode === 'strict'
+              ? 'Erzwungen (Nur PQ-Hybrid: ML-KEM-768 / sntrup761 + X25519)'
+              : 'Bevorzugt (PQ-Hybrid mit klassischem Fallback)'
+          }${hasCert ? ' · Zertifikat & Principals vollständig kompatibel' : ''}`,
+        ]
+      : []),
     ...(jumpHosts.length > 0
       ? [
           `  · Jumphost-Kette (${jumpHosts.length} ${jumpHosts.length === 1 ? 'Hop' : 'Hops'}): ${jumpRouteDisplay}`,
@@ -562,6 +816,8 @@ export async function executeSshCommand(params: {
 
   const failedValidation = hasCert && (meta.isExpired || meta.isNotYetValid || !principalAllowed);
 
+  const simulatedKex = pqMode === 'off' ? 'curve25519-sha256' : 'mlkem768x25519-sha256';
+
   return {
     mode: 'sandbox-dry-run',
     sshInvocation: displayInvocation,
@@ -569,5 +825,6 @@ export async function executeSshCommand(params: {
     stdout: checks.join('\n'),
     stderr: errLines.join('\n'),
     durationMs: Date.now() - started,
+    negotiatedKex: failedValidation ? undefined : simulatedKex,
   };
 }

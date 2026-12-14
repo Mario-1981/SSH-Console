@@ -234,6 +234,9 @@ impl Database {
                 notes TEXT NOT NULL DEFAULT '',
                 ping_enabled INTEGER NOT NULL DEFAULT 1,
                 ignore_host_key INTEGER NOT NULL DEFAULT 0,
+                post_quantum_kex TEXT NOT NULL DEFAULT 'default',
+                last_kex_algorithm TEXT,
+                last_kex_at TEXT,
                 categories_json TEXT NOT NULL DEFAULT '[]',
                 jump_hosts_json TEXT NOT NULL DEFAULT '[]',
                 last_online_at TEXT,
@@ -310,6 +313,7 @@ impl Database {
                 stdout TEXT NOT NULL,
                 stderr TEXT NOT NULL,
                 duration_ms INTEGER NOT NULL,
+                negotiated_kex TEXT NOT NULL DEFAULT '',
                 executed_at TEXT NOT NULL
             );
 
@@ -353,6 +357,18 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE user_servers ADD COLUMN ignore_host_key INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE user_servers ADD COLUMN post_quantum_kex TEXT NOT NULL DEFAULT 'default'",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE user_servers ADD COLUMN last_kex_algorithm TEXT",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE user_servers ADD COLUMN last_kex_at TEXT",
             [],
         );
         let _ = conn.execute(
@@ -416,6 +432,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE execution_logs ADD COLUMN ssh_invocation TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE execution_logs ADD COLUMN negotiated_kex TEXT NOT NULL DEFAULT ''",
             [],
         );
         let _ = conn.execute(
@@ -600,6 +620,12 @@ impl Database {
             passkey_enabled: Self::setting_bool_locked(conn, "passkey_enabled", false),
             passkey_enforced: Self::setting_bool_locked(conn, "passkey_enforced", false),
             allow_insecure_host_key: Self::setting_bool_locked(conn, "allow_insecure_host_key", false),
+            post_quantum_kex: crate::ssh::normalize_global_pq_policy(&Self::setting_str_locked(
+                conn,
+                "post_quantum_kex",
+                "off",
+            ))
+            .to_string(),
             public_url: Self::setting_str_locked(conn, "public_url", ""),
         }
     }
@@ -2205,7 +2231,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
         let mut stmt = conn
             .prepare(
-                "SELECT id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, shared_with_all, shared_with_user_ids, created_at, last_online_at, jump_hosts_json
+                "SELECT id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, shared_with_all, shared_with_user_ids, created_at, last_online_at, jump_hosts_json, post_quantum_kex, last_kex_algorithm, last_kex_at
                  FROM user_servers ORDER BY label ASC",
             )
             .map_err(|e| e.to_string())?;
@@ -2221,6 +2247,10 @@ impl Database {
                 let jump_hosts_json: String = r.get::<_, Option<String>>(17)?.unwrap_or_else(|| "[]".to_string());
                 let jump_hosts: Vec<JumpHost> =
                     serde_json::from_str(&jump_hosts_json).unwrap_or_default();
+                let pq_raw: String = r.get::<_, Option<String>>(18)?.unwrap_or_else(|| "default".to_string());
+                let post_quantum_kex = crate::ssh::normalize_server_pq_policy(&pq_raw).to_string();
+                let last_kex_algorithm: Option<String> = r.get(19)?;
+                let last_kex_at: Option<String> = r.get(20)?;
                 let has_jumps = !jump_hosts.is_empty();
                 Ok(UserServer {
                     id: r.get(0)?,
@@ -2235,6 +2265,9 @@ impl Database {
                     notes: r.get(9)?,
                     ping_enabled: if has_jumps { false } else { r.get::<_, i64>(10)? == 1 },
                     ignore_host_key: r.get::<_, i64>(11)? == 1,
+                    post_quantum_kex,
+                    last_kex_algorithm,
+                    last_kex_at,
                     categories,
                     jump_hosts,
                     last_online_at: if has_jumps { None } else { r.get(16)? },
@@ -2278,6 +2311,7 @@ impl Database {
         notes: &str,
         ping_enabled: bool,
         ignore_host_key: bool,
+        post_quantum_kex: &str,
         categories: &[String],
         jump_hosts: &[JumpHost],
         shared_with_all: bool,
@@ -2286,6 +2320,7 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
         let id = Uuid::new_v4().to_string();
         let now = Utc::now().to_rfc3339();
+        let clean_pq = crate::ssh::normalize_server_pq_policy(post_quantum_kex).to_string();
         let clean_categories = Self::normalize_server_categories(categories);
         let categories_json = serde_json::to_string(&clean_categories).map_err(|e| e.to_string())?;
         let jump_hosts_vec = jump_hosts.to_vec();
@@ -2302,8 +2337,8 @@ impl Database {
         };
         let shared_json = serde_json::to_string(&clean_shared).map_err(|e| e.to_string())?;
         conn.execute(
-            "INSERT INTO user_servers (id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, jump_hosts_json, shared_with_all, shared_with_user_ids, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+            "INSERT INTO user_servers (id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2, port, ssh_user, notes, ping_enabled, ignore_host_key, post_quantum_kex, categories_json, jump_hosts_json, shared_with_all, shared_with_user_ids, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 id,
                 user_id,
@@ -2317,6 +2352,7 @@ impl Database {
                 notes,
                 if effective_ping { 1i64 } else { 0i64 },
                 if ignore_host_key { 1i64 } else { 0i64 },
+                clean_pq,
                 categories_json,
                 jump_hosts_json,
                 if shared_with_all { 1i64 } else { 0i64 },
@@ -2339,6 +2375,9 @@ impl Database {
             notes: notes.to_string(),
             ping_enabled: effective_ping,
             ignore_host_key,
+            post_quantum_kex: clean_pq,
+            last_kex_algorithm: None,
+            last_kex_at: None,
             categories: clean_categories,
             jump_hosts: jump_hosts_vec,
             last_online_at: None,
@@ -2362,9 +2401,11 @@ impl Database {
         notes: &str,
         ping_enabled: bool,
         ignore_host_key: bool,
+        post_quantum_kex: &str,
         categories: &[String],
         jump_hosts: &[JumpHost],
     ) -> Result<Option<UserServer>, String> {
+        let clean_pq = crate::ssh::normalize_server_pq_policy(post_quantum_kex);
         let clean_categories = Self::normalize_server_categories(categories);
         let categories_json = serde_json::to_string(&clean_categories).map_err(|e| e.to_string())?;
         let jump_hosts_json = serde_json::to_string(jump_hosts).map_err(|e| e.to_string())?;
@@ -2375,9 +2416,11 @@ impl Database {
             let changed = conn
                 .execute(
                     "UPDATE user_servers
-                     SET label = ?1, ip_address = ?2, bmc_ip_address = ?3, bmc_ip_address2 = ?4, port = ?5, ssh_user = ?6, notes = ?7, ping_enabled = ?8, ignore_host_key = ?9, categories_json = ?10, jump_hosts_json = ?11,
-                         last_online_at = CASE WHEN ip_address != ?2 OR ?12 = 1 THEN NULL ELSE last_online_at END
-                     WHERE id = ?13 AND user_id = ?14",
+                     SET label = ?1, ip_address = ?2, bmc_ip_address = ?3, bmc_ip_address2 = ?4, port = ?5, ssh_user = ?6, notes = ?7, ping_enabled = ?8, ignore_host_key = ?9, post_quantum_kex = ?10, categories_json = ?11, jump_hosts_json = ?12,
+                         last_online_at = CASE WHEN ip_address != ?2 OR ?13 = 1 THEN NULL ELSE last_online_at END,
+                         last_kex_algorithm = CASE WHEN ip_address != ?2 THEN NULL ELSE last_kex_algorithm END,
+                         last_kex_at = CASE WHEN ip_address != ?2 THEN NULL ELSE last_kex_at END
+                     WHERE id = ?14 AND user_id = ?15",
                     params![
                         label,
                         ip,
@@ -2388,6 +2431,7 @@ impl Database {
                         notes,
                         if effective_ping { 1i64 } else { 0i64 },
                         if ignore_host_key { 1i64 } else { 0i64 },
+                        clean_pq,
                         categories_json,
                         jump_hosts_json,
                         if has_jumps { 1i64 } else { 0i64 },
@@ -2413,6 +2457,25 @@ impl Database {
         conn.execute(
             "UPDATE user_servers SET last_online_at = ?1 WHERE id = ?2",
             params![iso_timestamp, server_id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    }
+
+    pub fn record_server_last_kex(
+        &self,
+        server_id: &str,
+        kex_algorithm: &str,
+    ) -> Result<(), String> {
+        let clean = kex_algorithm.trim();
+        if !crate::ssh::is_valid_kex_algorithm_name(clean) {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
+        conn.execute(
+            "UPDATE user_servers SET last_kex_algorithm = ?1, last_kex_at = ?2 WHERE id = ?3",
+            params![clean, now, server_id],
         )
         .map_err(|e| e.to_string())?;
         Ok(())
@@ -2463,6 +2526,7 @@ impl Database {
         is_admin: bool,
         ping_enabled: Option<bool>,
         ignore_host_key: Option<bool>,
+        post_quantum_kex: Option<&str>,
         categories_action: Option<&str>,
         categories: &[String],
         sharing: Option<(bool, &[String])>,
@@ -2548,6 +2612,14 @@ impl Database {
                     conn.execute(
                         "UPDATE user_servers SET ignore_host_key = ?1 WHERE id = ?2 AND user_id = ?3",
                         params![if ignore_hk { 1i64 } else { 0i64 }, id, owner_user_id],
+                    )
+                    .map_err(|e| e.to_string())?;
+                }
+                if let Some(pq_raw) = post_quantum_kex {
+                    let clean_pq = crate::ssh::normalize_server_pq_policy(pq_raw);
+                    conn.execute(
+                        "UPDATE user_servers SET post_quantum_kex = ?1 WHERE id = ?2 AND user_id = ?3",
+                        params![clean_pq, id, owner_user_id],
                     )
                     .map_err(|e| e.to_string())?;
                 }
@@ -3550,8 +3622,8 @@ impl Database {
         let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
         conn.execute(
             "INSERT INTO execution_logs
-             (id, user_id, username, command_id, command_name, command_text, target_ip, target_port, ssh_user, server_label, certificate_id, certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr, duration_ms, executed_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+             (id, user_id, username, command_id, command_name, command_text, target_ip, target_port, ssh_user, server_label, certificate_id, certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr, duration_ms, negotiated_kex, executed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
             params![
                 log.id,
                 log.user_id,
@@ -3571,6 +3643,7 @@ impl Database {
                 log.stdout,
                 log.stderr,
                 log.duration_ms as i64,
+                log.negotiated_kex,
                 log.executed_at
             ],
         )
@@ -3599,13 +3672,13 @@ impl Database {
 
         let mut stmt = if effective_user_id.is_some() {
             conn.prepare(
-                "SELECT id, user_id, username, command_id, command_name, command_text, target_ip, target_port, ssh_user, server_label, certificate_id, certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr, duration_ms, executed_at
+                "SELECT id, user_id, username, command_id, command_name, command_text, target_ip, target_port, ssh_user, server_label, certificate_id, certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr, duration_ms, executed_at, negotiated_kex
                  FROM execution_logs WHERE user_id = ?1 ORDER BY executed_at DESC LIMIT 250",
             )
             .map_err(|e| e.to_string())?
         } else {
             conn.prepare(
-                "SELECT id, user_id, username, command_id, command_name, command_text, target_ip, target_port, ssh_user, server_label, certificate_id, certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr, duration_ms, executed_at
+                "SELECT id, user_id, username, command_id, command_name, command_text, target_ip, target_port, ssh_user, server_label, certificate_id, certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr, duration_ms, executed_at, negotiated_kex
                  FROM execution_logs ORDER BY executed_at DESC LIMIT 250",
             )
             .map_err(|e| e.to_string())?
@@ -3638,6 +3711,7 @@ impl Database {
                 stdout: r.get(15)?,
                 stderr: r.get(16)?,
                 duration_ms: r.get::<_, i64>(17)? as u64,
+                negotiated_kex: r.get::<_, Option<String>>(19)?.unwrap_or_default(),
                 executed_at: r.get(18)?,
             })
         };
@@ -3674,6 +3748,7 @@ impl Database {
                 passkey_enabled: false,
                 passkey_enforced: false,
                 allow_insecure_host_key: false,
+                post_quantum_kex: "off".into(),
                 public_url: String::new(),
             };
         };
@@ -3842,6 +3917,13 @@ impl Database {
         if let Some(v) = patch.allow_insecure_host_key {
             s.allow_insecure_host_key = v;
         }
+        if let Some(ref v) = patch.post_quantum_kex {
+            let trimmed = v.trim();
+            if !matches!(trimmed, "off" | "preferred" | "strict") {
+                return Err("Ungültige Post-Quantum-Richtlinie (erlaubt: off, preferred, strict).".into());
+            }
+            s.post_quantum_kex = trimmed.to_string();
+        }
         if let Some(ref v) = patch.public_url {
             s.public_url = Self::normalize_public_url(v)?;
         }
@@ -3901,6 +3983,7 @@ impl Database {
             "allow_insecure_host_key",
             if s.allow_insecure_host_key { "1" } else { "0" },
         )?;
+        Self::set_setting_locked(&conn, "post_quantum_kex", &s.post_quantum_kex)?;
         Self::set_setting_locked(&conn, "public_url", &s.public_url)?;
 
         Ok(s)
@@ -5070,6 +5153,7 @@ impl Database {
             "passkeyEnabled": policy.passkey_enabled,
             "passkeyEnforced": policy.passkey_enforced,
             "allowInsecureHostKey": policy.allow_insecure_host_key,
+            "postQuantumKex": policy.post_quantum_kex,
             "publicUrl": policy.public_url,
         });
 
@@ -5308,7 +5392,7 @@ impl Database {
                 .prepare(
                     "SELECT id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2,
                             port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, jump_hosts_json,
-                            last_online_at, shared_with_all, shared_with_user_ids, created_at
+                            last_online_at, shared_with_all, shared_with_user_ids, created_at, post_quantum_kex
                      FROM user_servers",
                 )
                 .map_err(|e| e.to_string())?;
@@ -5321,6 +5405,7 @@ impl Database {
                     let shared_json: String = r.get(16)?;
                     let shared_ids: Vec<String> =
                         serde_json::from_str(&shared_json).unwrap_or_default();
+                    let pq_raw: String = r.get::<_, Option<String>>(18)?.unwrap_or_else(|| "default".to_string());
                     Ok(serde_json::json!({
                         "id": r.get::<_, String>(0)?,
                         "userId": r.get::<_, String>(1)?,
@@ -5334,6 +5419,7 @@ impl Database {
                         "notes": r.get::<_, String>(9)?,
                         "pingEnabled": r.get::<_, i64>(10)? != 0,
                         "ignoreHostKey": r.get::<_, i64>(11)? != 0,
+                        "postQuantumKex": crate::ssh::normalize_server_pq_policy(&pq_raw),
                         "categories": cats,
                         "jumpHosts": jh,
                         "lastOnlineAt": r.get::<_, Option<String>>(14)?,
@@ -5560,7 +5646,7 @@ impl Database {
                     "SELECT id, user_id, username, command_id, command_name, command_text,
                             target_ip, target_port, ssh_user, server_label, certificate_id,
                             certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr,
-                            duration_ms, executed_at
+                            duration_ms, executed_at, negotiated_kex
                      FROM execution_logs ORDER BY executed_at DESC",
                 )
                 .map_err(|e| e.to_string())?;
@@ -5585,6 +5671,7 @@ impl Database {
                         "stdout": r.get::<_, String>(15)?,
                         "stderr": r.get::<_, String>(16)?,
                         "durationMs": r.get::<_, i64>(17)?,
+                        "negotiatedKex": r.get::<_, Option<String>>(19)?.unwrap_or_default(),
                         "executedAt": r.get::<_, String>(18)?,
                     }))
                 })
@@ -5811,6 +5898,11 @@ impl Database {
                 &conn,
                 "allow_insecure_host_key",
                 if get_b("allowInsecureHostKey", false) { "1" } else { "0" },
+            )?;
+            Self::set_setting_locked(
+                &conn,
+                "post_quantum_kex",
+                crate::ssh::normalize_global_pq_policy(&get_s("postQuantumKex", "off")),
             )?;
             Self::set_setting_locked(&conn, "public_url", &get_s("publicUrl", ""))?;
 
@@ -6259,6 +6351,11 @@ impl Database {
                         .get("ignoreHostKey")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
+                    let post_quantum_kex = crate::ssh::normalize_server_pq_policy(
+                        srv.get("postQuantumKex")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("default"),
+                    );
                     let categories_json = srv
                         .get("categories")
                         .and_then(|v| serde_json::to_string(v).ok())
@@ -6279,9 +6376,9 @@ impl Database {
                         .unwrap_or(&now_iso);
                     conn.execute(
                         "INSERT INTO user_servers (id, user_id, owner_username, label, ip_address, bmc_ip_address, bmc_ip_address2,
-                                                   port, ssh_user, notes, ping_enabled, ignore_host_key, categories_json, jump_hosts_json,
+                                                   port, ssh_user, notes, ping_enabled, ignore_host_key, post_quantum_kex, categories_json, jump_hosts_json,
                                                    last_online_at, shared_with_all, shared_with_user_ids, created_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                         params![
                             id,
                             user_id,
@@ -6295,6 +6392,7 @@ impl Database {
                             notes,
                             if ping_enabled { 1i64 } else { 0i64 },
                             if ignore_host_key { 1i64 } else { 0i64 },
+                            post_quantum_kex,
                             categories_json,
                             jump_hosts_json,
                             last_online_at,
@@ -6606,6 +6704,10 @@ impl Database {
                     let stdout = l.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
                     let stderr = l.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
                     let duration_ms = l.get("durationMs").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let negotiated_kex = l
+                        .get("negotiatedKex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
                     let executed_at = l
                         .get("executedAt")
                         .and_then(|v| v.as_str())
@@ -6615,8 +6717,8 @@ impl Database {
                         "INSERT INTO execution_logs (id, user_id, username, command_id, command_name, command_text,
                                                      target_ip, target_port, ssh_user, server_label, certificate_id,
                                                      certificate_key_id, mode, ssh_invocation, exit_code, stdout, stderr,
-                                                     duration_ms, executed_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+                                                     duration_ms, negotiated_kex, executed_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
                         params![
                             id,
                             user_id,
@@ -6636,6 +6738,7 @@ impl Database {
                             stdout,
                             stderr,
                             duration_ms,
+                            negotiated_kex,
                             executed_at,
                         ],
                     )
@@ -6736,7 +6839,7 @@ impl Database {
                 let mut stmt = conn
                     .prepare(
                         "SELECT label, ip_address, bmc_ip_address, port, ssh_user, notes,
-                                ping_enabled, ignore_host_key, categories_json, jump_hosts_json
+                                ping_enabled, ignore_host_key, categories_json, jump_hosts_json, post_quantum_kex
                          FROM user_servers
                          WHERE user_id = ?1
                          ORDER BY created_at ASC",
@@ -6748,6 +6851,7 @@ impl Database {
                         let cats: Vec<String> = serde_json::from_str(&cats_json).unwrap_or_default();
                         let jh_json: String = r.get(9)?;
                         let jh_raw: Vec<JumpHost> = serde_json::from_str(&jh_json).unwrap_or_default();
+                        let pq_raw: String = r.get::<_, Option<String>>(10)?.unwrap_or_else(|| "default".to_string());
                         let clean_jh: Vec<serde_json::Value> = jh_raw
                             .into_iter()
                             .map(|h| {
@@ -6778,6 +6882,7 @@ impl Database {
                             "jumpHosts": clean_jh,
                             "pingEnabled": ping_enabled,
                             "ignoreHostKey": r.get::<_, i64>(7)? != 0,
+                            "postQuantumKex": crate::ssh::normalize_server_pq_policy(&pq_raw),
                         }))
                     })
                     .map_err(|e| e.to_string())?;

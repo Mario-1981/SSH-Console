@@ -1,17 +1,163 @@
 use crate::models::{CertInspection, CommandStep, JumpHost, SshCommand, UserCertificateSecret};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::net::IpAddr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use tokio::process::Command;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
+
+const PREFERRED_PQ_KEX_ALGORITHMS: &[&str] = &[
+    "mlkem768x25519-sha256",
+    "sntrup761x25519-sha512",
+    "sntrup761x25519-sha512@openssh.com",
+];
+
+const CLASSICAL_FALLBACK_KEX_ALGORITHMS: &[&str] = &[
+    "curve25519-sha256",
+    "curve25519-sha256@libssh.org",
+    "diffie-hellman-group16-sha512",
+    "diffie-hellman-group18-sha512",
+];
+
+#[derive(Debug, Clone)]
+pub struct OpenSshPqCapabilities {
+    pub ssh_available: bool,
+    pub ssh_version: String,
+    pub supported_pq_kex: Vec<String>,
+    pub supported_classical_fallback: Vec<String>,
+}
+
+static PQ_CAPABILITIES_CACHE: OnceLock<OpenSshPqCapabilities> = OnceLock::new();
+
+pub fn get_openssh_pq_capabilities() -> &'static OpenSshPqCapabilities {
+    PQ_CAPABILITIES_CACHE.get_or_init(|| {
+        let ssh_path = Path::new("/usr/bin/ssh");
+        if !ssh_path.exists() {
+            return OpenSshPqCapabilities {
+                ssh_available: false,
+                ssh_version: String::new(),
+                supported_pq_kex: Vec::new(),
+                supported_classical_fallback: Vec::new(),
+            };
+        }
+
+        let ssh_version = StdCommand::new(ssh_path)
+            .arg("-V")
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| {
+                let err = String::from_utf8_lossy(&o.stderr);
+                let out = String::from_utf8_lossy(&o.stdout);
+                let combined = if !err.trim().is_empty() {
+                    err.to_string()
+                } else {
+                    out.to_string()
+                };
+                combined.lines().next().unwrap_or("").trim().to_string()
+            })
+            .unwrap_or_default();
+
+        let available_kex: HashSet<String> = StdCommand::new(ssh_path)
+            .args(["-Q", "kex"])
+            .stdin(Stdio::null())
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .map(|l| l.trim().to_string())
+                    .filter(|l| !l.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let supported_pq_kex = PREFERRED_PQ_KEX_ALGORITHMS
+            .iter()
+            .filter(|alg| available_kex.contains(**alg))
+            .map(|s| (*s).to_string())
+            .collect();
+        let supported_classical_fallback = CLASSICAL_FALLBACK_KEX_ALGORITHMS
+            .iter()
+            .filter(|alg| available_kex.contains(**alg))
+            .map(|s| (*s).to_string())
+            .collect();
+
+        OpenSshPqCapabilities {
+            ssh_available: true,
+            ssh_version,
+            supported_pq_kex,
+            supported_classical_fallback,
+        }
+    })
+}
+
+pub fn normalize_global_pq_policy(raw: &str) -> &'static str {
+    match raw.trim() {
+        "strict" => "strict",
+        "preferred" => "preferred",
+        _ => "off",
+    }
+}
+
+pub fn normalize_server_pq_policy(raw: &str) -> &'static str {
+    match raw.trim() {
+        "strict" => "strict",
+        "preferred" => "preferred",
+        "off" => "off",
+        _ => "default",
+    }
+}
+
+pub fn resolve_effective_pq_policy(global_policy: &str, target_override: Option<&str>) -> &'static str {
+    let global = normalize_global_pq_policy(global_policy);
+    if global == "strict" {
+        return "strict";
+    }
+    if let Some(ov) = target_override {
+        match ov.trim() {
+            "strict" => return "strict",
+            "preferred" => return "preferred",
+            "off" => return "off",
+            _ => {}
+        }
+    }
+    global
+}
+
+pub fn resolve_kex_algorithms_option(mode: &str) -> Result<Option<String>, String> {
+    match normalize_global_pq_policy(mode) {
+        "off" => Ok(None),
+        "strict" => {
+            let caps = get_openssh_pq_capabilities();
+            if caps.supported_pq_kex.is_empty() {
+                return Err(
+                    "Post-Quantum-KEX (Erzwungen) kann nicht verwendet werden: Der lokal installierte OpenSSH-Client unterstützt keine Post-Quantum-Algorithmen (erforderlich: OpenSSH >= 8.5 für sntrup761 oder >= 9.9 für ML-KEM-768)."
+                        .to_string(),
+                );
+            }
+            Ok(Some(caps.supported_pq_kex.join(",")))
+        }
+        "preferred" => {
+            let caps = get_openssh_pq_capabilities();
+            if caps.supported_pq_kex.is_empty() {
+                return Ok(None);
+            }
+            let mut list = caps.supported_pq_kex.clone();
+            list.extend(caps.supported_classical_fallback.iter().cloned());
+            Ok(Some(list.join(",")))
+        }
+        _ => Ok(None),
+    }
+}
 
 /// Kompiliert eine Befehlskette mit konfigurierbaren `sleep`-Pausen dazwischen
 /// in einen einzigen POSIX-kompatiblen SSH-Befehl.
@@ -164,6 +310,7 @@ pub fn write_ephemeral_ssh_config(
     cert_path: Option<&Path>,
     ignore_host_key: bool,
     known_hosts_path: Option<&Path>,
+    kex_algorithms: Option<&str>,
     use_askpass: bool,
     interactive_shell: bool,
 ) -> Result<PathBuf, String> {
@@ -178,6 +325,11 @@ pub fn write_ephemeral_ssh_config(
     lines.push("  IdentitiesOnly yes".to_string());
     lines.push("  PasswordAuthentication no".to_string());
     lines.push("  KbdInteractiveAuthentication no".to_string());
+    if let Some(kex) = kex_algorithms {
+        if !kex.trim().is_empty() {
+            lines.push(format!("  KexAlgorithms {}", kex.trim()));
+        }
+    }
     if !interactive_shell {
         if use_askpass {
             lines.push("  NumberOfPasswordPrompts 1".to_string());
@@ -1169,6 +1321,55 @@ pub struct SshRunOutput {
     pub stderr: String,
     pub duration_ms: u64,
     pub ssh_invocation: String,
+    pub negotiated_kex: String,
+}
+
+pub fn is_valid_kex_algorithm_name(alg: &str) -> bool {
+    let len = alg.len();
+    (3..=80).contains(&len)
+        && alg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'@' | b'-'))
+}
+
+pub fn is_post_quantum_kex_algorithm(alg: &str) -> bool {
+    let lower = alg.trim().to_ascii_lowercase();
+    lower.starts_with("mlkem") || lower.starts_with("sntrup761")
+}
+
+pub fn parse_ssh_debug_log(raw: &str) -> (Option<String>, Vec<String>) {
+    let mut negotiated: Option<String> = None;
+    let mut error_lines: Vec<String> = Vec::new();
+    for raw_line in raw.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("debug1:") {
+            let rest_trimmed = rest.trim();
+            if let Some(after_kex) = rest_trimmed.strip_prefix("kex:") {
+                let after_kex_trimmed = after_kex.trim();
+                if let Some(alg_raw) = after_kex_trimmed.strip_prefix("algorithm:") {
+                    let alg = alg_raw.trim();
+                    if is_valid_kex_algorithm_name(alg) {
+                        negotiated = Some(alg.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+        if line.starts_with("debug2:")
+            || line.starts_with("debug3:")
+            || line.starts_with("OpenSSH_")
+        {
+            continue;
+        }
+        if is_benign_known_hosts_added_line(line) {
+            continue;
+        }
+        error_lines.push(line.to_string());
+    }
+    (negotiated, error_lines)
 }
 
 fn is_benign_known_hosts_added_line(line: &str) -> bool {
@@ -1190,6 +1391,17 @@ fn filter_benign_ssh_stderr(stderr: &str) -> String {
     }
 }
 
+fn combine_stderr_with_debug_errors(raw_stderr: &str, debug_errors: &[String]) -> String {
+    let mut combined = raw_stderr.to_string();
+    if !debug_errors.is_empty() {
+        if !combined.trim().is_empty() && !combined.ends_with('\n') {
+            combined.push('\n');
+        }
+        combined.push_str(&debug_errors.join("\n"));
+    }
+    filter_benign_ssh_stderr(&combined)
+}
+
 /// Führt den freigegebenen SSH-Befehl über OpenSSH aus.
 /// Legt `zertifikat` (0600), `zertifikat.pub` (0644) und optional `zertifikat-cert.pub` (0644)
 /// sowie bei Bedarf ein einmaliges `SSH_ASKPASS`-Skript in einem isolierten 0700-Temp-Verzeichnis an
@@ -1207,9 +1419,11 @@ pub async fn run_ssh_command(
     passphrase: Option<&str>,
     workflow_vars: Option<&HashMap<String, String>>,
     ignore_host_key: bool,
+    post_quantum_kex: &str,
     known_hosts_path: &Path,
 ) -> Result<SshRunOutput, String> {
     let started = Instant::now();
+    let kex_algorithms = resolve_kex_algorithms_option(post_quantum_kex)?;
     let tmp_dir = TempDir::new().map_err(|e| format!("TempDir-Fehler: {e}"))?;
     fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 fehlgeschlagen: {e}"))?;
@@ -1274,17 +1488,27 @@ pub async fn run_ssh_command(
         "-o BatchMode=yes"
     };
 
+    let kex_display = match &kex_algorithms {
+        Some(k) => format!(" -o KexAlgorithms={k}"),
+        None => String::new(),
+    };
+
     let ssh_invocation = if has_cert {
         format!(
-            "ssh -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {mode_display} {host_key_display}{jump_display} -p {port} {ssh_user}@{ip} -- {}",
+            "ssh -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {mode_display}{kex_display} {host_key_display}{jump_display} -p {port} {ssh_user}@{ip} -- {}",
             command.command
         )
     } else {
         format!(
-            "ssh -i zertifikat -o IdentitiesOnly=yes {mode_display} {host_key_display}{jump_display} -p {port} {ssh_user}@{ip} -- {}",
+            "ssh -i zertifikat -o IdentitiesOnly=yes {mode_display}{kex_display} {host_key_display}{jump_display} -p {port} {ssh_user}@{ip} -- {}",
             command.command
         )
     };
+
+    let kex_log_path = tmp_dir.path().join("kex.log");
+    let _ = fs::write(&kex_log_path, b"");
+    let _ = fs::set_permissions(&kex_log_path, fs::Permissions::from_mode(0o600));
+    let kex_log_arg = kex_log_path.display().to_string();
 
     let ssh_config_path: Option<PathBuf>;
     let base_args: Vec<String> = if !proxy_jump_spec.is_empty() {
@@ -1298,12 +1522,16 @@ pub async fn run_ssh_command(
             } else {
                 Some(known_hosts_path)
             },
+            kex_algorithms.as_deref(),
             effective_pass.is_some(),
             false,
         )?;
         let cfg_str = cfg_path.display().to_string();
         ssh_config_path = Some(cfg_path);
         vec![
+            "-v".into(),
+            "-E".into(),
+            kex_log_arg,
             "-F".into(),
             cfg_str,
             "-o".into(),
@@ -1315,7 +1543,13 @@ pub async fn run_ssh_command(
         ]
     } else {
         ssh_config_path = None;
-        let mut args: Vec<String> = vec!["-i".into(), key_path.display().to_string()];
+        let mut args: Vec<String> = vec![
+            "-v".into(),
+            "-E".into(),
+            kex_log_arg,
+            "-i".into(),
+            key_path.display().to_string(),
+        ];
         if has_cert {
             args.push("-o".into());
             args.push(format!("CertificateFile={}", cert_path.display()));
@@ -1337,6 +1571,10 @@ pub async fn run_ssh_command(
             "-o".into(),
             "KbdInteractiveAuthentication=no".into(),
         ]);
+        if let Some(ref kex) = kex_algorithms {
+            args.push("-o".into());
+            args.push(format!("KexAlgorithms={kex}"));
+        }
         if ignore_host_key {
             args.extend([
                 "-o".into(),
@@ -1376,6 +1614,7 @@ pub async fn run_ssh_command(
                 stderr: format!("Ungültiger JSON-Workflow: {err_msg}"),
                 duration_ms: started.elapsed().as_millis() as u64,
                 ssh_invocation,
+                negotiated_kex: String::new(),
             }),
             Ok(validated) => {
                 let target_info = crate::workflow::WorkflowTargetInfo {
@@ -1392,6 +1631,9 @@ pub async fn run_ssh_command(
                 let home_shared = tmp_home.clone();
                 let askpass_shared = askpass_path.clone();
                 let pass_shared = pass_path.clone();
+                let kex_log_shared = kex_log_path.clone();
+                let last_kex = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+                let last_kex_shared = std::sync::Arc::clone(&last_kex);
 
                 let wf_out = crate::workflow::execute_workflow(
                     &validated,
@@ -1403,7 +1645,10 @@ pub async fn run_ssh_command(
                         let home_clone = home_shared.clone();
                         let askpass_clone = askpass_shared.clone();
                         let pass_clone = pass_shared.clone();
+                        let kex_log_clone = kex_log_shared.clone();
+                        let last_kex_clone = std::sync::Arc::clone(&last_kex_shared);
                         async move {
+                            let _ = fs::write(&kex_log_clone, b"");
                             let mut cmd = Command::new("/usr/bin/ssh");
                             cmd.env_clear()
                                 .env("PATH", "/usr/bin:/bin")
@@ -1419,11 +1664,24 @@ pub async fn run_ssh_command(
                             }
                             cmd.arg(&remote_cmd);
                             match timeout(step_timeout.max(Duration::from_secs(1)), cmd.output()).await {
-                                Ok(Ok(out)) => Ok(crate::workflow::StepExecOutput {
-                                    exit_code: out.status.code().unwrap_or(255),
-                                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                                    stderr: filter_benign_ssh_stderr(&String::from_utf8_lossy(&out.stderr)),
-                                }),
+                                Ok(Ok(out)) => {
+                                    let (neg, dbg_errs) = fs::read_to_string(&kex_log_clone)
+                                        .map(|raw| parse_ssh_debug_log(&raw))
+                                        .unwrap_or((None, Vec::new()));
+                                    if let Some(alg) = neg {
+                                        if let Ok(mut guard) = last_kex_clone.lock() {
+                                            *guard = alg;
+                                        }
+                                    }
+                                    Ok(crate::workflow::StepExecOutput {
+                                        exit_code: out.status.code().unwrap_or(255),
+                                        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                                        stderr: combine_stderr_with_debug_errors(
+                                            &String::from_utf8_lossy(&out.stderr),
+                                            &dbg_errs,
+                                        ),
+                                    })
+                                }
                                 Ok(Err(e)) => Err(format!("OpenSSH-Ausführung fehlgeschlagen: {e}")),
                                 Err(_) => Ok(crate::workflow::StepExecOutput {
                                     exit_code: 124,
@@ -1435,6 +1693,11 @@ pub async fn run_ssh_command(
                     },
                 )
                 .await;
+
+                let observed_kex = last_kex
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
 
                 match wf_out {
                     Ok(res) => {
@@ -1462,6 +1725,7 @@ pub async fn run_ssh_command(
                             stderr: res.stderr,
                             duration_ms: started.elapsed().as_millis() as u64,
                             ssh_invocation: wf_invocation,
+                            negotiated_kex: observed_kex,
                         })
                     }
                     Err(e) => Err(e),
@@ -1469,6 +1733,7 @@ pub async fn run_ssh_command(
             }
         }
     } else {
+        let _ = fs::write(&kex_log_path, b"");
         let mut cmd = Command::new("/usr/bin/ssh");
         cmd.env_clear()
             .env("PATH", "/usr/bin:/bin")
@@ -1486,13 +1751,22 @@ pub async fn run_ssh_command(
 
         let max_duration = Duration::from_secs(command.timeout_sec.clamp(5, 3600));
         match timeout(max_duration, cmd.output()).await {
-            Ok(Ok(out)) => Ok(SshRunOutput {
-                exit_code: out.status.code().unwrap_or(255),
-                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
-                stderr: filter_benign_ssh_stderr(&String::from_utf8_lossy(&out.stderr)),
-                duration_ms: started.elapsed().as_millis() as u64,
-                ssh_invocation,
-            }),
+            Ok(Ok(out)) => {
+                let (neg, dbg_errs) = fs::read_to_string(&kex_log_path)
+                    .map(|raw| parse_ssh_debug_log(&raw))
+                    .unwrap_or((None, Vec::new()));
+                Ok(SshRunOutput {
+                    exit_code: out.status.code().unwrap_or(255),
+                    stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                    stderr: combine_stderr_with_debug_errors(
+                        &String::from_utf8_lossy(&out.stderr),
+                        &dbg_errs,
+                    ),
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    ssh_invocation,
+                    negotiated_kex: neg.unwrap_or_default(),
+                })
+            }
             Ok(Err(e)) => Err(format!("OpenSSH-Ausführung fehlgeschlagen: {e}")),
             Err(_) => Ok(SshRunOutput {
                 exit_code: 124,
@@ -1500,12 +1774,14 @@ pub async fn run_ssh_command(
                 stderr: format!("Befehl nach {} Sekunden abgebrochen (Timeout).", command.timeout_sec),
                 duration_ms: started.elapsed().as_millis() as u64,
                 ssh_invocation,
+                negotiated_kex: String::new(),
             }),
         }
     };
 
     // Privatschlüssel und ggf. Passwortdatei vor dem Entfernen des TempDir mit Nullen überschreiben
     let _ = fs::write(&key_path, vec![0u8; private_key_plain.len()]);
+    let _ = fs::remove_file(&kex_log_path);
     if let Some(cfg) = ssh_config_path {
         let _ = fs::remove_file(cfg);
     }

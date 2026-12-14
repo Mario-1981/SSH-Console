@@ -208,6 +208,7 @@ pub struct AuthPolicySettings {
     pub passkey_enabled: bool,
     pub passkey_enforced: bool,
     pub allow_insecure_host_key: bool,
+    pub post_quantum_kex: String, // "off" | "preferred" | "strict"
     pub public_url: String,
 }
 
@@ -294,6 +295,10 @@ pub struct JumpHost {
     pub server_id: Option<String>,
 }
 
+fn default_server_post_quantum_kex() -> String {
+    "default".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UserServer {
@@ -309,6 +314,12 @@ pub struct UserServer {
     pub notes: String,
     pub ping_enabled: bool,
     pub ignore_host_key: bool,
+    #[serde(default = "default_server_post_quantum_kex", alias = "post_quantum_kex")]
+    pub post_quantum_kex: String, // "default" | "off" | "preferred" | "strict"
+    #[serde(default)]
+    pub last_kex_algorithm: Option<String>,
+    #[serde(default)]
+    pub last_kex_at: Option<String>,
     #[serde(default)]
     pub categories: Vec<String>,
     #[serde(default)]
@@ -562,6 +573,8 @@ pub struct ExecutionLog {
     pub stdout: String,
     pub stderr: String,
     pub duration_ms: u64,
+    #[serde(default)]
+    pub negotiated_kex: String,
     pub executed_at: String,
 }
 
@@ -666,6 +679,8 @@ pub struct BulkUpdateServersRequest {
     pub ping_enabled: Option<bool>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "post_quantum_kex")]
+    pub post_quantum_kex: Option<String>,
     #[serde(alias = "categories_action")]
     pub categories_action: Option<String>,
     pub categories: Option<Vec<String>>,
@@ -736,6 +751,8 @@ pub struct CreateServerRequest {
     pub ping_enabled: Option<bool>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "post_quantum_kex")]
+    pub post_quantum_kex: Option<String>,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
     #[serde(default, alias = "jump_hosts")]
@@ -764,6 +781,8 @@ pub struct UpdateServerRequest {
     pub ping_enabled: Option<bool>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "post_quantum_kex")]
+    pub post_quantum_kex: Option<String>,
     #[serde(default)]
     pub categories: Option<Vec<String>>,
     #[serde(default, alias = "jump_hosts")]
@@ -918,6 +937,8 @@ pub struct ExecuteTarget {
     pub ssh_user: Option<String>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "post_quantum_kex")]
+    pub post_quantum_kex: Option<String>,
     #[serde(default, alias = "jump_hosts")]
     pub jump_hosts: Option<Vec<JumpHost>>,
 }
@@ -1065,6 +1086,8 @@ pub struct AdminAuthSettingsPatchRequest {
     pub passkey_enforced: Option<bool>,
     #[serde(alias = "allow_insecure_host_key")]
     pub allow_insecure_host_key: Option<bool>,
+    #[serde(default, alias = "post_quantum_kex")]
+    pub post_quantum_kex: Option<String>,
     #[serde(default, alias = "public_url")]
     pub public_url: Option<String>,
 }

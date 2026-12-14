@@ -22,6 +22,7 @@ use zeroize::Zeroizing;
 pub struct ShellTicket {
     pub user_id: String,
     pub username: String,
+    pub server_id: Option<String>,
     pub server_label: String,
     pub ip_address: String,
     pub port: u16,
@@ -29,6 +30,7 @@ pub struct ShellTicket {
     pub certificate_id: String,
     pub passphrase: Option<Zeroizing<String>>,
     pub ignore_host_key: bool,
+    pub post_quantum_kex: String,
     pub jump_hosts: Vec<JumpHost>,
     pub cols: u16,
     pub rows: u16,
@@ -77,6 +79,8 @@ pub struct ShellTicketRequest {
     pub ssh_user: Option<String>,
     #[serde(alias = "ignore_host_key")]
     pub ignore_host_key: Option<bool>,
+    #[serde(default, alias = "post_quantum_kex")]
+    pub post_quantum_kex: Option<String>,
     #[serde(default, alias = "jump_hosts")]
     pub jump_hosts: Option<Vec<JumpHost>>,
     pub certificate_id: String,
@@ -95,6 +99,7 @@ pub struct ShellTicketResponse {
     pub ssh_user: String,
     pub server_label: String,
     pub jump_hosts: Vec<JumpHost>,
+    pub post_quantum_kex: String,
     pub certificate_name: String,
     pub openssh_available: bool,
 }
@@ -196,12 +201,16 @@ pub async fn handle_ssh_websocket(
     let pass_path = tmp_dir.path().join("passphrase");
     let askpass_path = tmp_dir.path().join("askpass.sh");
     let ssh_config_path = tmp_dir.path().join("ssh_config");
+    let kex_log_path = tmp_dir.path().join("kex.log");
+    let _ = fs::write(&kex_log_path, b"");
+    let _ = fs::set_permissions(&kex_log_path, fs::Permissions::from_mode(0o600));
     let has_cert = !cert.certificate.trim().is_empty();
     let effective_pass = passphrase_plain.as_deref().filter(|p| !p.is_empty());
 
     let wipe_secrets = || {
         let _ = fs::write(&key_path, vec![0u8; private_key_plain.len()]);
         let _ = fs::remove_file(&ssh_config_path);
+        let _ = fs::remove_file(&kex_log_path);
         if pass_path.exists() {
             let len = effective_pass.map(|p| p.len()).unwrap_or(16).max(16);
             let _ = fs::write(&pass_path, vec![0u8; len]);
@@ -335,14 +344,31 @@ pub async fn handle_ssh_websocket(
         "-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=<known_hosts>"
     };
 
+    let kex_algorithms = match crate::ssh::resolve_kex_algorithms_option(&ticket.post_quantum_kex) {
+        Ok(k) => k,
+        Err(e) => {
+            wipe_secrets();
+            let _ = ws_tx
+                .send(Message::Text(
+                    json!({ "type": "error", "message": e }).to_string(),
+                ))
+                .await;
+            return;
+        }
+    };
+    let kex_display = match &kex_algorithms {
+        Some(k) => format!(" -o KexAlgorithms={k}"),
+        None => String::new(),
+    };
+
     let ssh_invocation = if has_cert {
         format!(
-            "ssh -tt -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes {host_key_display}{jump_display} -p {} {}@{}",
+            "ssh -tt -i zertifikat -o CertificateFile=zertifikat-cert.pub -o IdentitiesOnly=yes{kex_display} {host_key_display}{jump_display} -p {} {}@{}",
             ticket.port, ticket.ssh_user, ticket.ip_address
         )
     } else {
         format!(
-            "ssh -tt -i zertifikat -o IdentitiesOnly=yes {host_key_display}{jump_display} -p {} {}@{}",
+            "ssh -tt -i zertifikat -o IdentitiesOnly=yes{kex_display} {host_key_display}{jump_display} -p {} {}@{}",
             ticket.port, ticket.ssh_user, ticket.ip_address
         )
     };
@@ -368,6 +394,7 @@ pub async fn handle_ssh_websocket(
             if has_cert { Some(cert_path.as_path()) } else { None },
             ticket.ignore_host_key,
             known_hosts_path.as_deref(),
+            kex_algorithms.as_deref(),
             effective_pass.is_some(),
             true,
         ) {
@@ -383,6 +410,9 @@ pub async fn handle_ssh_websocket(
             }
         };
         cmd.arg("-tt")
+            .arg("-v")
+            .arg("-E")
+            .arg(&kex_log_path)
             .arg("-F")
             .arg(&cfg_path)
             .arg("-o")
@@ -395,6 +425,9 @@ pub async fn handle_ssh_websocket(
             .stderr(Stdio::from(slave_file));
     } else {
         cmd.arg("-tt")
+            .arg("-v")
+            .arg("-E")
+            .arg(&kex_log_path)
             .arg("-i")
             .arg(&key_path);
 
@@ -409,6 +442,10 @@ pub async fn handle_ssh_websocket(
             .arg("PasswordAuthentication=no")
             .arg("-o")
             .arg("KbdInteractiveAuthentication=no");
+
+        if let Some(ref kex) = kex_algorithms {
+            cmd.arg("-o").arg(format!("KexAlgorithms={kex}"));
+        }
 
         if ticket.ignore_host_key {
             cmd.arg("-o")
@@ -483,6 +520,7 @@ pub async fn handle_ssh_websocket(
                 "mode": "openssh-live",
                 "target": format!("{}@{}:{}", ticket.ssh_user, ticket.ip_address, ticket.port),
                 "jumpHosts": &ticket.jump_hosts,
+                "postQuantumKex": &ticket.post_quantum_kex,
                 "certificateName": cert.name,
             })
             .to_string(),
@@ -530,9 +568,37 @@ pub async fn handle_ssh_websocket(
     });
 
     let mut exit_reason = String::from("Interaktive SSH-Sitzung beendet");
+    let mut kex_tick = tokio::time::interval(Duration::from_millis(150));
+    let mut kex_polls: u32 = 0;
+    let mut detected_kex = String::new();
+    let mut kex_emitted = false;
 
     loop {
         tokio::select! {
+            _ = kex_tick.tick(), if !kex_emitted && kex_polls < 100 => {
+                kex_polls += 1;
+                if let Ok(raw) = fs::read_to_string(&kex_log_path) {
+                    let (neg, _) = crate::ssh::parse_ssh_debug_log(&raw);
+                    if let Some(alg) = neg {
+                        let pq_active = crate::ssh::is_post_quantum_kex_algorithm(&alg);
+                        detected_kex = alg.clone();
+                        kex_emitted = true;
+                        if let Some(ref sid) = ticket.server_id {
+                            let _ = state.db.record_server_last_kex(sid, &alg);
+                        }
+                        let _ = ws_tx
+                            .send(Message::Text(
+                                json!({
+                                    "type": "kex",
+                                    "negotiatedKex": alg,
+                                    "postQuantumActive": pq_active,
+                                })
+                                .to_string(),
+                            ))
+                            .await;
+                    }
+                }
+            }
             maybe_out = out_rx.recv() => {
                 match maybe_out {
                     Some(text) => {
@@ -602,6 +668,42 @@ pub async fn handle_ssh_websocket(
         }
     };
 
+    let mut stderr_text = String::new();
+    if let Ok(raw) = fs::read_to_string(&kex_log_path) {
+        let (neg, err_lines) = crate::ssh::parse_ssh_debug_log(&raw);
+        if let Some(alg) = neg {
+            if !kex_emitted {
+                let pq_active = crate::ssh::is_post_quantum_kex_algorithm(&alg);
+                detected_kex = alg.clone();
+                if let Some(ref sid) = ticket.server_id {
+                    let _ = state.db.record_server_last_kex(sid, &alg);
+                }
+                let _ = ws_tx
+                    .send(Message::Text(
+                        json!({
+                            "type": "kex",
+                            "negotiatedKex": alg,
+                            "postQuantumActive": pq_active,
+                        })
+                        .to_string(),
+                    ))
+                    .await;
+            }
+        }
+        if exit_code != 0 && !err_lines.is_empty() {
+            stderr_text = err_lines.join("\n");
+            let _ = ws_tx
+                .send(Message::Text(
+                    json!({
+                        "type": "output",
+                        "data": format!("\r\n\x1b[31m{}\x1b[0m\r\n", err_lines.join("\r\n")),
+                    })
+                    .to_string(),
+                ))
+                .await;
+        }
+    }
+
     let _ = ws_tx
         .send(Message::Text(
             json!({
@@ -641,8 +743,9 @@ pub async fn handle_ssh_websocket(
         ssh_invocation,
         exit_code,
         stdout: exit_reason,
-        stderr: String::new(),
+        stderr: stderr_text,
         duration_ms: started.elapsed().as_millis() as u64,
+        negotiated_kex: detected_kex,
         executed_at: chrono::Utc::now().to_rfc3339(),
     };
     let _ = state.db.insert_log(&log);

@@ -101,6 +101,15 @@ export interface UserSecurityStatus {
   passkeys: WebAuthnCredentialItem[];
 }
 
+export type PostQuantumKexPolicy = 'off' | 'preferred' | 'strict';
+export type ServerPostQuantumKex = 'default' | PostQuantumKexPolicy;
+
+export interface SshPqCapabilities {
+  sshAvailable: boolean;
+  sshVersion: string;
+  supportedPqKex: string[];
+}
+
 export interface AppSettings {
   instanceName: string;
   initializedAt: string | null;
@@ -119,6 +128,7 @@ export interface AppSettings {
   passkeyEnabled: boolean;
   passkeyEnforced: boolean;
   allowInsecureHostKey: boolean;
+  postQuantumKex?: PostQuantumKexPolicy;
   publicUrl?: string;
   maxBackgroundJobs?: number;
 }
@@ -142,6 +152,8 @@ export interface AdminAuthSettings {
   passkeyEnabled: boolean;
   passkeyEnforced: boolean;
   allowInsecureHostKey: boolean;
+  postQuantumKex?: PostQuantumKexPolicy;
+  sshCapabilities?: SshPqCapabilities;
   publicUrl: string;
   callbackUrl: string;
 }
@@ -226,10 +238,19 @@ export interface UserServer {
   jumpHosts?: JumpHost[];
   pingEnabled: boolean;
   ignoreHostKey?: boolean;
+  postQuantumKex?: ServerPostQuantumKex;
+  lastKexAlgorithm?: string | null;
+  lastKexAt?: string | null;
   lastOnlineAt?: string | null;
   sharedWithAll: boolean;
   sharedWithUserIds: string[];
   createdAt: string;
+}
+
+export function isPostQuantumKexAlgorithm(alg?: string | null): boolean {
+  if (!alg) return false;
+  const lower = alg.trim().toLowerCase();
+  return lower.startsWith('mlkem') || lower.startsWith('sntrup761');
 }
 
 export interface BmcCheckResult {
@@ -360,6 +381,7 @@ export interface ExecutionLog {
   stdout: string;
   stderr: string;
   durationMs: number;
+  negotiatedKex?: string;
   executedAt: string;
 }
 

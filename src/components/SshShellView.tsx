@@ -18,10 +18,20 @@ import {
   X,
   Lock,
   Route,
+  Atom,
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import type { ActiveTab, JumpHost, User, UserCertificate, UserServer } from '../types';
+import {
+  isPostQuantumKexAlgorithm,
+  type ActiveTab,
+  type JumpHost,
+  type PostQuantumKexPolicy,
+  type ServerPostQuantumKex,
+  type User,
+  type UserCertificate,
+  type UserServer,
+} from '../types';
 import { SearchableServerSelect } from './SearchableServerSelect';
 import { SearchableSelect } from './SearchableSelect';
 import {
@@ -54,6 +64,7 @@ interface SshShellViewProps {
   isVisible?: boolean;
   opensshAvailable: boolean;
   allowInsecureHostKey?: boolean;
+  globalPostQuantumKex?: PostQuantumKexPolicy;
   servers: UserServer[];
   certificates: UserCertificate[];
   onNavigate: (tab: ActiveTab) => void;
@@ -82,6 +93,7 @@ interface SshShellTabPaneProps {
   isExpanded: boolean;
   user: User;
   allowInsecureHostKey: boolean;
+  globalPostQuantumKex: PostQuantumKexPolicy;
   servers: UserServer[];
   certificates: UserCertificate[];
   onToggleExpand: () => void;
@@ -121,6 +133,7 @@ function SshShellTabPane({
   isExpanded,
   user,
   allowInsecureHostKey,
+  globalPostQuantumKex,
   servers,
   certificates,
   onToggleExpand,
@@ -143,6 +156,7 @@ function SshShellTabPane({
   const [customIp, setCustomIp] = useState('');
   const [customPort, setCustomPort] = useState(22);
   const [customIgnoreHostKey, setCustomIgnoreHostKey] = useState(false);
+  const [customPostQuantumKex, setCustomPostQuantumKex] = useState<ServerPostQuantumKex>('default');
   const [customJumpHosts, setCustomJumpHosts] = useState<JumpHost[]>([]);
   const [sshUser, setSshUser] = useState(
     initialServer?.sshUser || user.defaultSshUser || 'root'
@@ -154,6 +168,9 @@ function SshShellTabPane({
   const [activeTargetLabel, setActiveTargetLabel] = useState<string>('');
   const [activeJumpHosts, setActiveJumpHosts] = useState<JumpHost[]>([]);
   const [activeCertLabel, setActiveCertLabel] = useState<string>('');
+  const [activePqPolicy, setActivePqPolicy] = useState<PostQuantumKexPolicy | null>(null);
+  const [activeNegotiatedKex, setActiveNegotiatedKex] = useState<string | null>(null);
+  const [activePqActive, setActivePqActive] = useState<boolean | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [hostKeyNotice, setHostKeyNotice] = useState<string | null>(null);
   const [resettingHostKey, setResettingHostKey] = useState(false);
@@ -461,6 +478,9 @@ function SshShellTabPane({
 
     closeSocket(true);
     const attemptId = ++connectAttemptRef.current;
+    setActiveNegotiatedKex(null);
+    setActivePqActive(null);
+    setActivePqPolicy(null);
     setConnState('connecting');
 
     const term = termRef.current;
@@ -485,6 +505,7 @@ function SshShellTabPane({
               port: customPort,
               sshUser: sshUser.trim() || user.defaultSshUser || 'root',
               ignoreHostKey: allowInsecureHostKey ? customIgnoreHostKey : false,
+              postQuantumKex: customPostQuantumKex,
               ...(effectiveCustomJumpHosts.length > 0
                 ? { jumpHosts: effectiveCustomJumpHosts }
                 : {}),
@@ -505,6 +526,7 @@ function SshShellTabPane({
       );
       setActiveJumpHosts(resolvedJumpHosts);
       setActiveCertLabel(ticketRes.certificateName);
+      setActivePqPolicy(ticketRes.postQuantumKex ?? 'off');
 
       if (term) {
         term.reset();
@@ -512,8 +534,14 @@ function SshShellTabPane({
           resolvedJumpHosts.length > 0
             ? ` via ${formatJumpChainCompact(resolvedJumpHosts)}`
             : '';
+        const pqSuffix =
+          ticketRes.postQuantumKex === 'strict'
+            ? ' [PQ Strict]'
+            : ticketRes.postQuantumKex === 'preferred'
+              ? ' [PQ Preferred]'
+              : '';
         term.writeln(
-          `\x1b[90mVerbinde zu ${ticketRes.sshUser}@${ticketRes.targetIp}:${ticketRes.targetPort}${jumpSuffix} (${ticketRes.certificateName})...\x1b[0m`
+          `\x1b[90mVerbinde zu ${ticketRes.sshUser}@${ticketRes.targetIp}:${ticketRes.targetPort}${jumpSuffix}${pqSuffix} (${ticketRes.certificateName})...\x1b[0m`
         );
       }
 
@@ -544,6 +572,8 @@ function SshShellTabPane({
             code?: number;
             reason?: string;
             message?: string;
+            negotiatedKex?: string;
+            postQuantumActive?: boolean;
           };
           if (msg.type === 'ready') {
             if (msg.mode === 'sandbox-preview') {
@@ -559,6 +589,13 @@ function SshShellTabPane({
               setStatusMessage(null);
             }
             term?.focus();
+          } else if (msg.type === 'kex' && typeof msg.negotiatedKex === 'string' && msg.negotiatedKex) {
+            setActiveNegotiatedKex(msg.negotiatedKex);
+            setActivePqActive(
+              typeof msg.postQuantumActive === 'boolean'
+                ? msg.postQuantumActive
+                : isPostQuantumKexAlgorithm(msg.negotiatedKex)
+            );
           } else if (msg.type === 'output' && typeof msg.data === 'string') {
             term?.write(msg.data);
           } else if (msg.type === 'error') {
@@ -1002,65 +1039,118 @@ function SshShellTabPane({
 
         <div className="pt-2 border-t border-slate-100 dark:border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
           {targetMode === 'custom' ? (
-            <label
-              className={`inline-flex items-center gap-2 text-xs ${
-                allowInsecureHostKey && !isLive
-                  ? 'text-slate-700 dark:text-slate-300 cursor-pointer'
-                  : 'text-slate-400 cursor-not-allowed'
-              }`}
-            >
-              <input
-                type="checkbox"
-                checked={allowInsecureHostKey ? customIgnoreHostKey : false}
-                disabled={isLive || !allowInsecureHostKey}
-                onChange={(e) => setCustomIgnoreHostKey(e.target.checked)}
-                className="rounded border-slate-300 dark:border-slate-700 text-amber-600 dark:text-amber-400 focus:ring-amber-600 disabled:opacity-50"
-              />
-              <span>
-                {tr('Host-Key-Prüfung deaktivieren', 'Disable Host Key Checking')}{' '}
-                <code className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                  (StrictHostKeyChecking=no, UserKnownHostsFile=/dev/null)
-                </code>
-                {!allowInsecureHostKey && (
-                  <span className="text-amber-700 dark:text-amber-400 ml-1.5">
-                    ({tr('vom Admin global verboten', 'globally prohibited by admin')})
-                  </span>
-                )}
-              </span>
-            </label>
-          ) : selectedServer?.ignoreHostKey ? (
-            <div className="text-xs flex items-center gap-1.5">
-              <AlertTriangle
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  allowInsecureHostKey ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'
+            <div className="flex flex-wrap items-center gap-4">
+              <label
+                className={`inline-flex items-center gap-2 text-xs ${
+                  allowInsecureHostKey && !isLive
+                    ? 'text-slate-700 dark:text-slate-300 cursor-pointer'
+                    : 'text-slate-400 cursor-not-allowed'
                 }`}
-              />
-              {allowInsecureHostKey ? (
-                <span className="text-amber-800 dark:text-amber-300">
-                  {tr(
-                    'Host-Key-Prüfung für diesen Server deaktiviert:',
-                    'Host key checking disabled for this server:'
-                  )}{' '}
-                  <code className="font-mono text-[11px]">
-                    StrictHostKeyChecking=no · UserKnownHostsFile=/dev/null
+              >
+                <input
+                  type="checkbox"
+                  checked={allowInsecureHostKey ? customIgnoreHostKey : false}
+                  disabled={isLive || !allowInsecureHostKey}
+                  onChange={(e) => setCustomIgnoreHostKey(e.target.checked)}
+                  className="rounded border-slate-300 dark:border-slate-700 text-amber-600 dark:text-amber-400 focus:ring-amber-600 disabled:opacity-50"
+                />
+                <span>
+                  {tr('Host-Key-Prüfung deaktivieren', 'Disable Host Key Checking')}{' '}
+                  <code className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                    (StrictHostKeyChecking=no, UserKnownHostsFile=/dev/null)
                   </code>
+                  {!allowInsecureHostKey && (
+                    <span className="text-amber-700 dark:text-amber-400 ml-1.5">
+                      ({tr('vom Admin global verboten', 'globally prohibited by admin')})
+                    </span>
+                  )}
                 </span>
+              </label>
+
+              <div className="inline-flex items-center gap-2 text-xs">
+                <Atom className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+                <span className="text-slate-600 dark:text-slate-400">PQ-KEX:</span>
+                {globalPostQuantumKex === 'strict' ? (
+                  <span className="font-medium text-blue-800 dark:text-blue-300">
+                    {tr('Erzwungen (Admin)', 'Strict (Admin)')}
+                  </span>
+                ) : (
+                  <select
+                    value={customPostQuantumKex}
+                    disabled={isLive}
+                    onChange={(e) =>
+                      setCustomPostQuantumKex(e.target.value as ServerPostQuantumKex)
+                    }
+                    className="px-2 py-0.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:opacity-50"
+                  >
+                    <option value="default">
+                      {tr(
+                        `Global (${globalPostQuantumKex === 'preferred' ? 'Bevorzugt' : 'Aus'})`,
+                        `Global (${globalPostQuantumKex === 'preferred' ? 'Preferred' : 'Off'})`
+                      )}
+                    </option>
+                    <option value="preferred">{tr('Bevorzugt', 'Preferred')}</option>
+                    <option value="strict">{tr('Erzwungen', 'Strict')}</option>
+                    <option value="off">{tr('Aus', 'Off')}</option>
+                  </select>
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-3">
+              {selectedServer?.ignoreHostKey ? (
+                <div className="text-xs flex items-center gap-1.5">
+                  <AlertTriangle
+                    className={`w-3.5 h-3.5 shrink-0 ${
+                      allowInsecureHostKey ? 'text-amber-600 dark:text-amber-400' : 'text-slate-400'
+                    }`}
+                  />
+                  {allowInsecureHostKey ? (
+                    <span className="text-amber-800 dark:text-amber-300">
+                      {tr(
+                        'Host-Key-Prüfung für diesen Server deaktiviert:',
+                        'Host key checking disabled for this server:'
+                      )}{' '}
+                      <code className="font-mono text-[11px]">
+                        StrictHostKeyChecking=no · UserKnownHostsFile=/dev/null
+                      </code>
+                    </span>
+                  ) : (
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {tr(
+                        'Host-Key-Prüfung wird trotz Server-Option vom Administrator global erzwungen.',
+                        'Host key checking is globally enforced by the administrator despite this server’s setting.'
+                      )}
+                    </span>
+                  )}
+                </div>
               ) : (
-                <span className="text-slate-500 dark:text-slate-400">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
                   {tr(
-                    'Host-Key-Prüfung wird trotz Server-Option vom Administrator global erzwungen.',
-                    'Host key checking is globally enforced by the administrator despite this server’s setting.'
+                    'Host-Key-Prüfung aktiv (StrictHostKeyChecking=accept-new)',
+                    'Host key verification active (StrictHostKeyChecking=accept-new)'
                   )}
                 </span>
               )}
+
+              {(() => {
+                const effPq: PostQuantumKexPolicy =
+                  globalPostQuantumKex === 'strict'
+                    ? 'strict'
+                    : selectedServer?.postQuantumKex && selectedServer.postQuantumKex !== 'default'
+                      ? selectedServer.postQuantumKex
+                      : globalPostQuantumKex;
+                if (effPq === 'off') return null;
+                return (
+                  <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-800 dark:text-blue-300">
+                    <Atom className="w-3.5 h-3.5 shrink-0 text-blue-700 dark:text-blue-400" />
+                    {effPq === 'strict'
+                      ? tr('Post-Quantum KEX: Erzwungen', 'Post-Quantum KEX: Strict')
+                      : tr('Post-Quantum KEX: Bevorzugt', 'Post-Quantum KEX: Preferred')}
+                  </span>
+                );
+              })()}
             </div>
-          ) : (
-            <span className="text-xs text-slate-500 dark:text-slate-400">
-              {tr(
-                'Host-Key-Prüfung aktiv (StrictHostKeyChecking=accept-new)',
-                'Host key verification active (StrictHostKeyChecking=accept-new)'
-              )}
-            </span>
           )}
 
           {!effectiveIgnoreHostKey && (
@@ -1130,6 +1220,47 @@ function SshShellTabPane({
               <>
                 <span aria-hidden="true" className="text-slate-600 dark:text-slate-400 hidden sm:inline">·</span>
                 <span className="text-slate-400 truncate hidden sm:inline">{activeCertLabel}</span>
+              </>
+            )}
+            {activeNegotiatedKex && (
+              <>
+                <span aria-hidden="true" className="text-slate-600 dark:text-slate-400">·</span>
+                {activePqActive ? (
+                  <span
+                    title={tr(
+                      `Post-Quantum-Schlüsselaustausch aktiv (${activeNegotiatedKex}) – Verbindung gegen „Harvest Now, Decrypt Later“ geschützt.`,
+                      `Post-Quantum key exchange active (${activeNegotiatedKex}) — connection protected against "Harvest Now, Decrypt Later".`
+                    )}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-emerald-700/70 bg-emerald-950/80 text-emerald-300 font-mono text-[11px] font-medium shrink-0"
+                  >
+                    <Atom className="w-3 h-3 shrink-0 text-emerald-400" />
+                    <span>{tr('PQ aktiv', 'PQ active')}</span>
+                    <span className="hidden xl:inline text-emerald-400/90">· {activeNegotiatedKex}</span>
+                  </span>
+                ) : activePqPolicy === 'preferred' || activePqPolicy === 'strict' ? (
+                  <span
+                    title={tr(
+                      `Klassischer Fallback aktiv (${activeNegotiatedKex}) – Zielserver unterstützt keinen Post-Quantum-KEX (erforderlich: OpenSSH >= 8.5 / 9.9 auf dem Zielserver).`,
+                      `Classical fallback active (${activeNegotiatedKex}) — target server does not support Post-Quantum KEX (requires OpenSSH >= 8.5 / 9.9 on the target server).`
+                    )}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-amber-700/70 bg-amber-950/80 text-amber-300 font-mono text-[11px] font-medium shrink-0"
+                  >
+                    <AlertTriangle className="w-3 h-3 shrink-0 text-amber-400" />
+                    <span>{tr('Klassisch (Fallback)', 'Classical (Fallback)')}</span>
+                    <span className="hidden xl:inline text-amber-400/90">· {activeNegotiatedKex}</span>
+                  </span>
+                ) : (
+                  <span
+                    title={tr(
+                      `Ausgehandelter SSH-KEX: ${activeNegotiatedKex} (klassisch, PQ deaktiviert)`,
+                      `Negotiated SSH KEX: ${activeNegotiatedKex} (classical, PQ disabled)`
+                    )}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-700 bg-slate-800/90 text-slate-300 font-mono text-[11px] shrink-0"
+                  >
+                    <span>{tr('Klassisch', 'Classical')}</span>
+                    <span className="hidden xl:inline text-slate-400">· {activeNegotiatedKex}</span>
+                  </span>
+                )}
               </>
             )}
           </div>
@@ -1230,6 +1361,7 @@ export function SshShellView({
   isVisible = true,
   opensshAvailable,
   allowInsecureHostKey = false,
+  globalPostQuantumKex = 'off',
   servers,
   certificates,
   onNavigate,
@@ -1515,6 +1647,7 @@ export function SshShellView({
               isExpanded={isExpanded}
               user={user}
               allowInsecureHostKey={allowInsecureHostKey}
+              globalPostQuantumKex={globalPostQuantumKex}
               servers={servers}
               certificates={certificates}
               onToggleExpand={() => setIsExpanded((v) => !v)}

@@ -500,6 +500,19 @@ export function normalizeJumpHosts(
   return result;
 }
 
+export type PostQuantumKexPolicy = 'off' | 'preferred' | 'strict';
+export type ServerPostQuantumKex = 'default' | PostQuantumKexPolicy;
+
+export function normalizePostQuantumKexPolicy(raw: unknown): PostQuantumKexPolicy {
+  if (raw === 'strict' || raw === 'preferred' || raw === 'off') return raw;
+  return 'off';
+}
+
+export function normalizeServerPostQuantumKex(raw: unknown): ServerPostQuantumKex {
+  if (raw === 'strict' || raw === 'preferred' || raw === 'off' || raw === 'default') return raw;
+  return 'default';
+}
+
 export interface UserServer {
   id: string;
   userId: string;
@@ -515,6 +528,9 @@ export interface UserServer {
   jumpHosts: JumpHost[];
   pingEnabled: boolean;
   ignoreHostKey: boolean;
+  postQuantumKex: ServerPostQuantumKex;
+  lastKexAlgorithm?: string | null;
+  lastKexAt?: string | null;
   lastOnlineAt?: string | null;
   sharedWithAll: boolean;
   sharedWithUserIds: string[];
@@ -606,6 +622,7 @@ export interface ExecutionLog {
   stdout: string;
   stderr: string;
   durationMs: number;
+  negotiatedKex?: string;
   executedAt: string;
 }
 
@@ -636,6 +653,7 @@ export interface AppSettings {
   passkeyEnforced: boolean;
   // SSH Security
   allowInsecureHostKey: boolean;
+  postQuantumKex: PostQuantumKexPolicy;
   // Public base URL / domain for curl API snippets (e.g. https://ssh.example.net)
   publicUrl: string;
   // Max concurrent background quick-command jobs allowed globally (1..50)
@@ -751,6 +769,7 @@ function emptyDb(): DatabaseSchema {
       passkeyEnabled: false,
       passkeyEnforced: false,
       allowInsecureHostKey: false,
+      postQuantumKex: 'off',
       publicUrl: '',
       maxBackgroundJobs: 5,
     },
@@ -992,6 +1011,9 @@ class Store {
           jumpHosts,
           pingEnabled: jumpHosts.length > 0 ? false : typeof s.pingEnabled === 'boolean' ? s.pingEnabled : true,
           ignoreHostKey: Boolean(s.ignoreHostKey),
+          postQuantumKex: normalizeServerPostQuantumKex((s as Partial<UserServer>).postQuantumKex),
+          lastKexAlgorithm: typeof s.lastKexAlgorithm === 'string' && s.lastKexAlgorithm.trim() ? s.lastKexAlgorithm.trim() : null,
+          lastKexAt: typeof s.lastKexAt === 'string' && s.lastKexAt.trim() ? s.lastKexAt.trim() : null,
           lastOnlineAt: jumpHosts.length > 0 ? null : typeof s.lastOnlineAt === 'string' ? s.lastOnlineAt : null,
           sharedWithAll: Boolean(s.sharedWithAll),
           sharedWithUserIds: Array.isArray(s.sharedWithUserIds) ? s.sharedWithUserIds : [],
@@ -1082,6 +1104,7 @@ class Store {
         passkeyEnabled,
         passkeyEnforced: Boolean(parsed.settings?.passkeyEnforced && passkeyEnabled),
         allowInsecureHostKey: Boolean(parsed.settings?.allowInsecureHostKey),
+        postQuantumKex: normalizePostQuantumKexPolicy(parsed.settings?.postQuantumKex),
         publicUrl: typeof parsed.settings?.publicUrl === 'string' ? parsed.settings.publicUrl : '',
         maxBackgroundJobs: Number.isFinite(Number(parsed.settings?.maxBackgroundJobs))
           ? Math.min(50, Math.max(1, Math.round(Number(parsed.settings?.maxBackgroundJobs))))
@@ -1310,6 +1333,7 @@ class Store {
     passkeyEnabled?: boolean;
     passkeyEnforced?: boolean;
     allowInsecureHostKey?: boolean;
+    postQuantumKex?: PostQuantumKexPolicy;
     publicUrl?: string;
   }): AppSettings {
     const s = this.db.settings;
@@ -1402,6 +1426,9 @@ class Store {
 
     if (patch.allowInsecureHostKey !== undefined) {
       s.allowInsecureHostKey = Boolean(patch.allowInsecureHostKey);
+    }
+    if (patch.postQuantumKex !== undefined) {
+      s.postQuantumKex = normalizePostQuantumKexPolicy(patch.postQuantumKex);
     }
 
     if (patch.publicUrl !== undefined) {
@@ -2414,6 +2441,7 @@ class Store {
     jumpHosts?: JumpHost[];
     pingEnabled?: boolean;
     ignoreHostKey?: boolean;
+    postQuantumKex?: ServerPostQuantumKex;
     sharedWithAll?: boolean;
     sharedWithUserIds?: string[];
   }): UserServer {
@@ -2444,6 +2472,9 @@ class Store {
       jumpHosts,
       pingEnabled: effectivePingEnabled,
       ignoreHostKey: Boolean(params.ignoreHostKey),
+      postQuantumKex: normalizeServerPostQuantumKex(params.postQuantumKex),
+      lastKexAlgorithm: null,
+      lastKexAt: null,
       lastOnlineAt: null,
       sharedWithAll,
       sharedWithUserIds,
@@ -2469,6 +2500,7 @@ class Store {
       jumpHosts?: JumpHost[];
       pingEnabled?: boolean;
       ignoreHostKey?: boolean;
+      postQuantumKex?: ServerPostQuantumKex;
     }
   ): UserServer {
     const srv = this.db.servers.find((s) => s.id === id);
@@ -2490,6 +2522,8 @@ class Store {
       const nextIp = patch.ipAddress.trim();
       if (nextIp !== srv.ipAddress) {
         srv.lastOnlineAt = null;
+        srv.lastKexAlgorithm = null;
+        srv.lastKexAt = null;
       }
       srv.ipAddress = nextIp;
     }
@@ -2515,6 +2549,9 @@ class Store {
       srv.pingEnabled = Boolean(patch.pingEnabled);
     }
     if (patch.ignoreHostKey !== undefined) srv.ignoreHostKey = Boolean(patch.ignoreHostKey);
+    if (patch.postQuantumKex !== undefined) {
+      srv.postQuantumKex = normalizeServerPostQuantumKex(patch.postQuantumKex);
+    }
     this.save();
     return srv;
   }
@@ -2523,6 +2560,16 @@ class Store {
     const srv = this.db.servers.find((s) => s.id === serverId);
     if (!srv) return;
     srv.lastOnlineAt = isoTimestamp;
+    this.save();
+  }
+
+  recordServerLastKex(serverId: string, kexAlgorithm: string): void {
+    const clean = typeof kexAlgorithm === 'string' ? kexAlgorithm.trim() : '';
+    if (!clean || !/^[a-zA-Z0-9._@-]{3,80}$/.test(clean)) return;
+    const srv = this.db.servers.find((s) => s.id === serverId);
+    if (!srv) return;
+    srv.lastKexAlgorithm = clean;
+    srv.lastKexAt = new Date().toISOString();
     this.save();
   }
 
@@ -2551,6 +2598,7 @@ class Store {
     isAdmin: boolean;
     pingEnabled?: boolean;
     ignoreHostKey?: boolean;
+    postQuantumKex?: ServerPostQuantumKex;
     categoriesAction?: 'add' | 'remove' | 'replace';
     categories?: string[];
     sharing?: { sharedWithAll: boolean; sharedWithUserIds: string[] };
@@ -2602,6 +2650,9 @@ class Store {
       }
       if (params.ignoreHostKey !== undefined) {
         srv.ignoreHostKey = Boolean(params.ignoreHostKey);
+      }
+      if (params.postQuantumKex !== undefined) {
+        srv.postQuantumKex = normalizeServerPostQuantumKex(params.postQuantumKex);
       }
       if (params.categoriesAction === 'replace') {
         srv.categories = [...normalizedCats];
@@ -3664,6 +3715,7 @@ class Store {
     const restoredSettings: AppSettings = {
       ...emptyDb().settings,
       ...settingsRest,
+      postQuantumKex: normalizePostQuantumKexPolicy(settingsRest.postQuantumKex),
       initializedAt:
         typeof settingsRest.initializedAt === 'string' && settingsRest.initializedAt
           ? settingsRest.initializedAt
@@ -3834,6 +3886,7 @@ class Store {
               jumpHosts: cleanJumpHosts,
               pingEnabled: cleanJumpHosts.length > 0 ? false : Boolean(s.pingEnabled),
               ignoreHostKey: Boolean(s.ignoreHostKey),
+              postQuantumKex: normalizeServerPostQuantumKex(s.postQuantumKex),
             };
           })
       : [];
@@ -4072,6 +4125,9 @@ class Store {
             jumpHosts,
             pingEnabled: effectivePingEnabled,
             ignoreHostKey: effectiveIgnoreHostKey,
+            postQuantumKex: normalizeServerPostQuantumKex(rawSrv.postQuantumKex),
+            lastKexAlgorithm: null,
+            lastKexAt: null,
             lastOnlineAt: null,
             sharedWithAll: false,
             sharedWithUserIds: [],

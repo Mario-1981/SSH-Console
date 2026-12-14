@@ -255,6 +255,7 @@ fn serialize_public_settings(state: &SharedState) -> serde_json::Value {
         "passkeyEnabled": policy.passkey_enabled,
         "passkeyEnforced": policy.passkey_enabled && policy.passkey_enforced,
         "allowInsecureHostKey": policy.allow_insecure_host_key,
+        "postQuantumKex": policy.post_quantum_kex,
         "publicUrl": policy.public_url,
         "maxBackgroundJobs": state.db.get_max_background_jobs()
     })
@@ -262,6 +263,7 @@ fn serialize_public_settings(state: &SharedState) -> serde_json::Value {
 
 fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> serde_json::Value {
     let policy = state.db.get_auth_policy();
+    let caps = ssh::get_openssh_pq_capabilities();
     let sso_configured = policy.is_sso_configured();
     let local_disabled =
         policy.local_login_disabled && policy.sso_enabled && sso_configured && policy.sso_tested_at.is_some();
@@ -284,6 +286,12 @@ fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> se
         "passkeyEnabled": policy.passkey_enabled,
         "passkeyEnforced": policy.passkey_enabled && policy.passkey_enforced,
         "allowInsecureHostKey": policy.allow_insecure_host_key,
+        "postQuantumKex": policy.post_quantum_kex,
+        "sshCapabilities": {
+            "sshAvailable": caps.ssh_available,
+            "sshVersion": caps.ssh_version,
+            "supportedPqKex": caps.supported_pq_kex,
+        },
         "publicUrl": policy.public_url,
         "callbackUrl": get_sso_callback_url(headers)
     })
@@ -2465,6 +2473,19 @@ async fn api_create_server(
         ));
     }
     let ignore_host_key = policy.allow_insecure_host_key && req.ignore_host_key.unwrap_or(false);
+    let post_quantum_kex = match req.post_quantum_kex.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                ));
+            }
+            trimmed
+        }
+        None => "default",
+    };
     let categories = req.categories.unwrap_or_default();
     let server = state
         .db
@@ -2480,6 +2501,7 @@ async fn api_create_server(
             req.notes.as_deref().unwrap_or(""),
             ping_enabled,
             ignore_host_key,
+            post_quantum_kex,
             &categories,
             &jump_hosts,
             shared_all,
@@ -2569,6 +2591,19 @@ async fn api_import_servers(
         ));
     }
     let ignore_host_key = policy.allow_insecure_host_key && req.ignore_host_key.unwrap_or(false);
+    let post_quantum_kex = match req.post_quantum_kex.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                ));
+            }
+            trimmed
+        }
+        None => "default",
+    };
     let ping_enabled = req.ping_enabled.unwrap_or(true);
     let categories = req.categories.unwrap_or_default();
     let can_share = user.role == "admin" || user.permissions.share_resources;
@@ -2615,6 +2650,7 @@ async fn api_import_servers(
                 &entry.notes,
                 ping_enabled,
                 ignore_host_key,
+                post_quantum_kex,
                 &categories,
                 &[],
                 shared_all,
@@ -2737,6 +2773,19 @@ async fn api_update_server(
         ));
     }
     let ignore_host_key = req.ignore_host_key.unwrap_or(existing.ignore_host_key);
+    let post_quantum_kex = match req.post_quantum_kex.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                ));
+            }
+            trimmed.to_string()
+        }
+        None => existing.post_quantum_kex,
+    };
     let categories = req.categories.unwrap_or(existing.categories);
 
     let updated = state
@@ -2753,6 +2802,7 @@ async fn api_update_server(
             notes.trim(),
             ping_enabled,
             ignore_host_key,
+            &post_quantum_kex,
             &categories,
             &jump_hosts,
         )
@@ -2885,8 +2935,22 @@ async fn api_bulk_update_servers(
             "Das Deaktivieren der Host-Key-Prüfung (StrictHostKeyChecking=no) ist global vom Administrator verboten.",
         ));
     }
+    let pq_opt = match req.post_quantum_kex.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+                return Err(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                ));
+            }
+            Some(trimmed)
+        }
+        None => None,
+    };
     if req.ping_enabled.is_none()
         && req.ignore_host_key.is_none()
+        && pq_opt.is_none()
         && cat_action.is_none()
         && req.sharing.is_none()
     {
@@ -2895,7 +2959,11 @@ async fn api_bulk_update_servers(
             "Bitte wählen Sie mindestens eine zu ändernde Einstellung aus.",
         ));
     }
-    if req.ping_enabled.is_some() || req.ignore_host_key.is_some() || cat_action.is_some() {
+    if req.ping_enabled.is_some()
+        || req.ignore_host_key.is_some()
+        || pq_opt.is_some()
+        || cat_action.is_some()
+    {
         require_perm(
             &user,
             user.permissions.manage_own_servers,
@@ -2917,6 +2985,7 @@ async fn api_bulk_update_servers(
             can_share,
             req.ping_enabled,
             req.ignore_host_key,
+            pq_opt,
             cat_action,
             &cats,
             sharing_tuple,
@@ -5500,7 +5569,7 @@ async fn api_shell_ticket(
         })?;
 
     let policy = state.db.get_auth_policy();
-    let (target_ip, target_port, ssh_user, server_label, ignore_host_key, jump_hosts) =
+    let (target_server_id, target_ip, target_port, ssh_user, server_label, ignore_host_key, post_quantum_kex, jump_hosts) =
         if let Some(server_id) = req
             .server_id
             .as_deref()
@@ -5529,12 +5598,19 @@ async fn api_shell_ticket(
                 None => srv.ssh_user.clone(),
             };
             let effective_ignore = policy.allow_insecure_host_key && srv.ignore_host_key;
+            let effective_pq = ssh::resolve_effective_pq_policy(
+                &policy.post_quantum_kex,
+                Some(&srv.post_quantum_kex),
+            )
+            .to_string();
             (
+                Some(srv.id),
                 srv.ip_address,
                 srv.port,
                 effective_user,
                 srv.label,
                 effective_ignore,
+                effective_pq,
                 srv.jump_hosts,
             )
         } else {
@@ -5561,12 +5637,17 @@ async fn api_shell_ticket(
             }
             let effective_ignore =
                 policy.allow_insecure_host_key && req.ignore_host_key.unwrap_or(false);
+            let effective_pq = ssh::resolve_effective_pq_policy(
+                &policy.post_quantum_kex,
+                req.post_quantum_kex.as_deref(),
+            )
+            .to_string();
             let custom_jumps = match req.jump_hosts.as_deref() {
                 Some(raw) => ssh::validate_jump_hosts(raw, &valid_user)
                     .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
                 None => Vec::new(),
             };
-            (ip.clone(), port, valid_user, ip, effective_ignore, custom_jumps)
+            (None, ip.clone(), port, valid_user, ip, effective_ignore, effective_pq, custom_jumps)
         };
 
     let token = state
@@ -5574,6 +5655,7 @@ async fn api_shell_ticket(
         .issue(shell::ShellTicket {
             user_id: user.id,
             username: user.username,
+            server_id: target_server_id,
             server_label: server_label.clone(),
             ip_address: target_ip.clone(),
             port: target_port,
@@ -5584,6 +5666,7 @@ async fn api_shell_ticket(
                 .filter(|p| !p.is_empty())
                 .map(zeroize::Zeroizing::new),
             ignore_host_key,
+            post_quantum_kex: post_quantum_kex.clone(),
             jump_hosts: jump_hosts.clone(),
             cols: req.cols.unwrap_or(100),
             rows: req.rows.unwrap_or(30),
@@ -5598,6 +5681,7 @@ async fn api_shell_ticket(
         ssh_user,
         server_label,
         jump_hosts,
+        post_quantum_kex,
         certificate_name: cert.name,
         openssh_available: Path::new("/usr/bin/ssh").exists(),
     }))
@@ -5717,7 +5801,7 @@ async fn api_execute(
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?,
     );
 
-    let mut resolved_targets: Vec<(String, u16, String, String, bool, Vec<models::JumpHost>)> =
+    let mut resolved_targets: Vec<(Option<String>, String, u16, String, String, bool, &'static str, Vec<models::JumpHost>)> =
         Vec::with_capacity(req.targets.len());
     for target in req.targets {
         let resolved = if let Some(srv_id) = target.server_id {
@@ -5726,12 +5810,18 @@ async fn api_execute(
                 .get_accessible_server(&srv_id, &user.id)
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
                 .ok_or_else(|| err_resp(StatusCode::NOT_FOUND, "Server nicht gefunden."))?;
+            let effective_pq = ssh::resolve_effective_pq_policy(
+                &policy.post_quantum_kex,
+                Some(&srv.post_quantum_kex),
+            );
             (
+                Some(srv.id),
                 srv.ip_address,
                 srv.port,
                 srv.ssh_user,
                 srv.label,
                 policy.allow_insecure_host_key && srv.ignore_host_key,
+                effective_pq,
                 srv.jump_hosts,
             )
         } else {
@@ -5744,12 +5834,16 @@ async fn api_execute(
             let lbl = ip.clone();
             let ignore =
                 policy.allow_insecure_host_key && target.ignore_host_key.unwrap_or(false);
+            let effective_pq = ssh::resolve_effective_pq_policy(
+                &policy.post_quantum_kex,
+                target.post_quantum_kex.as_deref(),
+            );
             let jumps = match target.jump_hosts.as_deref() {
                 Some(raw) => ssh::validate_jump_hosts(raw, &ssh_u)
                     .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
                 None => Vec::new(),
             };
-            (ip, target.port.unwrap_or(22), ssh_u, lbl, ignore, jumps)
+            (None, ip, target.port.unwrap_or(22), ssh_u, lbl, ignore, effective_pq, jumps)
         };
         resolved_targets.push(resolved);
     }
@@ -5761,7 +5855,7 @@ async fn api_execute(
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SSH_JOBS));
 
     let mut handles = Vec::with_capacity(resolved_targets.len());
-    for (ip, port, ssh_user, label, ignore_host_key, jump_hosts) in resolved_targets {
+    for (server_id_opt, ip, port, ssh_user, label, ignore_host_key, post_quantum_kex, jump_hosts) in resolved_targets {
         let st = Arc::clone(&state);
         let sem = Arc::clone(&semaphore);
         let cmd_ref = Arc::clone(&cmd);
@@ -5799,10 +5893,17 @@ async fn api_execute(
                 pass_opt,
                 wf_vars_ref.as_ref().as_ref(),
                 ignore_host_key,
+                post_quantum_kex,
                 kh_ref.as_path(),
             )
             .await
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            if let Some(ref sid) = server_id_opt {
+                if !result.negotiated_kex.is_empty() {
+                    let _ = st.db.record_server_last_kex(sid, &result.negotiated_kex);
+                }
+            }
 
             let cert_key_id = if cert_ref.key_id.is_empty() {
                 cert_ref.name.clone()
@@ -5829,6 +5930,7 @@ async fn api_execute(
                 stdout: result.stdout,
                 stderr: result.stderr,
                 duration_ms: result.duration_ms,
+                negotiated_kex: result.negotiated_kex,
                 executed_at: Utc::now().to_rfc3339(),
             };
             let _ = st.db.insert_log(&log);
@@ -6280,6 +6382,7 @@ async fn api_execute_batch(
     let known_hosts_path = Arc::new(known_hosts_path);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_SSH_JOBS));
     let allow_insecure_host_key = policy.allow_insecure_host_key;
+    let global_pq_policy = policy.post_quantum_kex.clone();
 
     let mut handles = Vec::with_capacity(prepared.len());
     for (srv, cmd, merged_vars) in prepared {
@@ -6288,6 +6391,7 @@ async fn api_execute_batch(
         let cert_ref = Arc::clone(&cert);
         let pass_ref = Arc::clone(&resolved_passphrase);
         let kh_ref = Arc::clone(&known_hosts_path);
+        let g_pq = global_pq_policy.clone();
         let uid = user.id.clone();
         let uname = user.username.clone();
 
@@ -6307,6 +6411,8 @@ async fn api_execute_batch(
             };
 
             let ignore_host_key = allow_insecure_host_key && srv.ignore_host_key;
+            let effective_pq =
+                ssh::resolve_effective_pq_policy(&g_pq, Some(&srv.post_quantum_kex));
             let result = ssh::run_ssh_command(
                 &srv.ip_address,
                 srv.port,
@@ -6319,10 +6425,15 @@ async fn api_execute_batch(
                 pass_opt,
                 merged_vars.as_ref(),
                 ignore_host_key,
+                effective_pq,
                 kh_ref.as_path(),
             )
             .await
             .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+            if !result.negotiated_kex.is_empty() {
+                let _ = st.db.record_server_last_kex(&srv.id, &result.negotiated_kex);
+            }
 
             let cert_key_id = if cert_ref.key_id.is_empty() {
                 cert_ref.name.clone()
@@ -6349,6 +6460,7 @@ async fn api_execute_batch(
                 stdout: result.stdout,
                 stderr: result.stderr,
                 duration_ms: result.duration_ms,
+                negotiated_kex: result.negotiated_kex,
                 executed_at: Utc::now().to_rfc3339(),
             };
             let _ = st.db.insert_log(&log);
@@ -6530,6 +6642,7 @@ async fn api_execute_batch_async(
     let resolved_passphrase = Arc::new(resolved_passphrase);
     let known_hosts_path = Arc::new(known_hosts_path);
     let allow_insecure_host_key = policy.allow_insecure_host_key;
+    let global_pq_policy = policy.post_quantum_kex.clone();
     let uid = user.id.clone();
     let uname = user.username.clone();
 
@@ -6543,6 +6656,7 @@ async fn api_execute_batch_async(
             let cert_ref = Arc::clone(&cert);
             let pass_ref = Arc::clone(&resolved_passphrase);
             let kh_ref = Arc::clone(&known_hosts_path);
+            let g_pq = global_pq_policy.clone();
             let uid_ref = uid.clone();
             let uname_ref = uname.clone();
             let jid_ref = job_id.clone();
@@ -6569,6 +6683,8 @@ async fn api_execute_batch_async(
                             None => None,
                         };
                         let ignore_host_key = allow_insecure_host_key && srv.ignore_host_key;
+                        let effective_pq =
+                            ssh::resolve_effective_pq_policy(&g_pq, Some(&srv.post_quantum_kex));
                         match ssh::run_ssh_command(
                             &srv.ip_address,
                             srv.port,
@@ -6581,31 +6697,38 @@ async fn api_execute_batch_async(
                             pass_opt,
                             merged_vars.as_ref(),
                             ignore_host_key,
+                            effective_pq,
                             kh_ref.as_path(),
                         )
                         .await
                         {
-                            Ok(result) => ExecutionLog {
-                                id: Uuid::new_v4().to_string(),
-                                user_id: uid_ref,
-                                username: uname_ref,
-                                command_id: cmd.id.clone(),
-                                command_name: cmd.name.clone(),
-                                command_text: cmd.command.clone(),
-                                target_ip: srv.ip_address,
-                                target_port: srv.port,
-                                ssh_user: srv.ssh_user,
-                                server_label: srv.label,
-                                certificate_id: cert_ref.id.clone(),
-                                certificate_key_id: cert_key_id,
-                                mode: "openssh-live".into(),
-                                ssh_invocation: result.ssh_invocation,
-                                exit_code: result.exit_code,
-                                stdout: result.stdout,
-                                stderr: result.stderr,
-                                duration_ms: result.duration_ms,
-                                executed_at: Utc::now().to_rfc3339(),
-                            },
+                            Ok(result) => {
+                                if !result.negotiated_kex.is_empty() {
+                                    let _ = st.db.record_server_last_kex(&srv.id, &result.negotiated_kex);
+                                }
+                                ExecutionLog {
+                                    id: Uuid::new_v4().to_string(),
+                                    user_id: uid_ref,
+                                    username: uname_ref,
+                                    command_id: cmd.id.clone(),
+                                    command_name: cmd.name.clone(),
+                                    command_text: cmd.command.clone(),
+                                    target_ip: srv.ip_address,
+                                    target_port: srv.port,
+                                    ssh_user: srv.ssh_user,
+                                    server_label: srv.label,
+                                    certificate_id: cert_ref.id.clone(),
+                                    certificate_key_id: cert_key_id,
+                                    mode: "openssh-live".into(),
+                                    ssh_invocation: result.ssh_invocation,
+                                    exit_code: result.exit_code,
+                                    stdout: result.stdout,
+                                    stderr: result.stderr,
+                                    duration_ms: result.duration_ms,
+                                    negotiated_kex: result.negotiated_kex,
+                                    executed_at: Utc::now().to_rfc3339(),
+                                }
+                            }
                             Err(e) => ExecutionLog {
                                 id: Uuid::new_v4().to_string(),
                                 user_id: uid_ref,
@@ -6625,6 +6748,7 @@ async fn api_execute_batch_async(
                                 stdout: String::new(),
                                 stderr: e,
                                 duration_ms: 0,
+                                negotiated_kex: String::new(),
                                 executed_at: Utc::now().to_rfc3339(),
                             },
                         }
@@ -6648,6 +6772,7 @@ async fn api_execute_batch_async(
                         stdout: String::new(),
                         stderr: e,
                         duration_ms: 0,
+                        negotiated_kex: String::new(),
                         executed_at: Utc::now().to_rfc3339(),
                     },
                 };
@@ -7481,6 +7606,11 @@ async fn api_account_import(
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false)
                     && allow_insecure_host_key;
+                let post_quantum_kex = ssh::normalize_server_pq_policy(
+                    srv.get("postQuantumKex")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("default"),
+                );
 
                 match state.db.create_server(
                     &user.id,
@@ -7494,6 +7624,7 @@ async fn api_account_import(
                     &notes,
                     ping_enabled,
                     ignore_host_key,
+                    post_quantum_kex,
                     &categories,
                     &valid_jh,
                     false,

@@ -1,11 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Atom,
   Bell,
   CheckCircle2,
   Copy,
   ExternalLink,
   Fingerprint,
   Globe,
+  Info,
   KeyRound,
   Lock,
   RefreshCw,
@@ -16,7 +18,13 @@ import {
 } from 'lucide-react';
 import { api } from '../api';
 import { useI18n } from '../i18n';
-import type { AdminAuthSettings, AppSettings, User } from '../types';
+import type {
+  AdminAuthSettings,
+  AppSettings,
+  PostQuantumKexPolicy,
+  SshPqCapabilities,
+  User,
+} from '../types';
 
 interface AuthSecurityAdminViewProps {
   onSettingsUpdated: (settings: AppSettings, updatedUser?: User | null) => void;
@@ -55,6 +63,8 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [passkeyEnforced, setPasskeyEnforced] = useState(false);
   const [allowInsecureHostKey, setAllowInsecureHostKey] = useState(false);
+  const [postQuantumKex, setPostQuantumKex] = useState<PostQuantumKexPolicy>('off');
+  const [sshCapabilities, setSshCapabilities] = useState<SshPqCapabilities | null>(null);
   const [publicUrl, setPublicUrl] = useState('');
   const [hostKeyStats, setHostKeyStats] = useState<{ totalEntries: number; userFiles: number } | null>(null);
   const [confirmClearHostKeys, setConfirmClearHostKeys] = useState(false);
@@ -83,6 +93,12 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
     setPasskeyEnabled(a.passkeyEnabled);
     setPasskeyEnforced(a.passkeyEnforced);
     setAllowInsecureHostKey(Boolean(a.allowInsecureHostKey));
+    setPostQuantumKex(
+      a.postQuantumKex === 'preferred' || a.postQuantumKex === 'strict'
+        ? a.postQuantumKex
+        : 'off'
+    );
+    setSshCapabilities(a.sshCapabilities ?? null);
     setPublicUrl(a.publicUrl || '');
     setCallbackUrl(a.callbackUrl);
   }
@@ -204,6 +220,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
         passkeyEnabled,
         passkeyEnforced,
         allowInsecureHostKey,
+        postQuantumKex,
         publicUrl: publicUrl.trim(),
       });
       applyLoaded(res.authSettings);
@@ -945,6 +962,144 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
                 {tr('Alle Host-Keys global löschen', 'Delete All Host Keys Globally')}
               </button>
             )}
+          </div>
+        </div>
+      </section>
+
+      {/* Section 4b: Post-Quantum SSH Encryption (Hybrid KEX) */}
+      <section className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-6 space-y-5">
+        <div className="flex items-start gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
+          <Atom className="w-5 h-5 text-blue-700 dark:text-blue-400 mt-0.5 shrink-0" />
+          <div>
+            <h2 className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
+              {tr(
+                'SSH-Sicherheit: Post-Quantum-Verschlüsselung (Hybrid Key Exchange)',
+                'SSH Security: Post-Quantum Encryption (Hybrid Key Exchange)'
+              )}
+            </h2>
+            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+              {tr(
+                'Schützt SSH-Sitzungen, Kurzbefehle und Jumphost-Ketten gegen „Harvest Now, Decrypt Later“-Angriffe mittels quantensicherem OpenSSH-Hybrid-KEX (ML-KEM-768 / sntrup761 + X25519).',
+                'Protects SSH sessions, quick commands, and ProxyJump chains against Harvest-Now-Decrypt-Later attacks using OpenSSH hybrid post-quantum KEX (ML-KEM-768 / sntrup761 + X25519).'
+              )}
+            </p>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          {(
+            [
+              {
+                value: 'off' as PostQuantumKexPolicy,
+                title: tr('Aus (OpenSSH-Standard)', 'Off (OpenSSH Default)'),
+                desc: tr(
+                  'Kein globaler KEX erzwungen. OpenSSH nutzt seine Systemvorgabe; Benutzer können Post-Quantum optional pro Server aktivieren.',
+                  'No global KEX enforced. OpenSSH uses its system default; users may opt into post-quantum per server.'
+                ),
+              },
+              {
+                value: 'preferred' as PostQuantumKexPolicy,
+                title: tr('Bevorzugt (Hybrid PQ + Fallback)', 'Preferred (Hybrid PQ + Fallback)'),
+                desc: tr(
+                  'Handelt bevorzugt ML-KEM-768 oder sntrup761 aus und fällt bei älteren Ziel-Servern automatisch auf Curve25519 / DH zurück. Pro Server überschreibbar.',
+                  'Prefers ML-KEM-768 or sntrup761 and automatically falls back to Curve25519 / DH on legacy targets. Can be overridden per server.'
+                ),
+              },
+              {
+                value: 'strict' as PostQuantumKexPolicy,
+                title: tr('Erzwungen (Nur Post-Quantum)', 'Strict (Post-Quantum Only)'),
+                desc: tr(
+                  'Erlaubt ausschließlich quantensichere Hybrid-KEX-Verfahren für alle Server, freie IPs und Jumphosts. Global verbindlich – kann pro Server nicht abgeschwächt werden.',
+                  'Allows only post-quantum hybrid KEX algorithms across all servers, custom IPs, and jump hosts. Globally enforced — cannot be weakened per server.'
+                ),
+              },
+            ] as const
+          ).map((opt) => {
+            const active = postQuantumKex === opt.value;
+            return (
+              <label
+                key={opt.value}
+                className={`flex flex-col gap-1.5 p-3.5 rounded-md border transition-colors cursor-pointer ${
+                  active
+                    ? 'border-blue-600 dark:border-blue-500 bg-blue-50/70 dark:bg-blue-950/40'
+                    : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700 bg-white dark:bg-slate-900'
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <input
+                    type="radio"
+                    name="admin-post-quantum-kex"
+                    value={opt.value}
+                    checked={active}
+                    onChange={() => setPostQuantumKex(opt.value)}
+                    className="w-4 h-4 text-blue-700 dark:text-blue-400 focus:ring-blue-600"
+                  />
+                  <span className="text-sm font-medium text-slate-900 dark:text-slate-100">
+                    {opt.title}
+                  </span>
+                </div>
+                <span className="text-xs text-slate-600 dark:text-slate-400 pl-6 leading-relaxed">
+                  {opt.desc}
+                </span>
+              </label>
+            );
+          })}
+        </div>
+
+        {/* Detected local OpenSSH PQ capability */}
+        {sshCapabilities && (
+          <div className="p-3.5 rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 text-xs space-y-1.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                {tr('Lokaler OpenSSH-Client auf diesem Server:', 'Local OpenSSH client on this server:')}
+              </span>
+              <span className="font-mono text-slate-700 dark:text-slate-300">
+                {sshCapabilities.sshAvailable
+                  ? sshCapabilities.sshVersion || 'OpenSSH'
+                  : tr('Nicht installiert (Sandbox / Vorschau)', 'Not installed (Sandbox / Preview)')}
+              </span>
+            </div>
+            {sshCapabilities.sshAvailable && (
+              <div className="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-400">
+                <span>{tr('Erkannte PQ-KEX-Verfahren:', 'Detected PQ KEX algorithms:')}</span>
+                {sshCapabilities.supportedPqKex.length > 0 ? (
+                  sshCapabilities.supportedPqKex.map((alg) => (
+                    <code
+                      key={alg}
+                      className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300 font-mono text-[11px]"
+                    >
+                      {alg}
+                    </code>
+                  ))
+                ) : (
+                  <span className="text-amber-700 dark:text-amber-400 font-medium">
+                    {tr(
+                      'Keine PQ-KEX-Verfahren erkannt (OpenSSH >= 9.0 für sntrup761 bzw. >= 9.9 für ML-KEM-768 erforderlich).',
+                      'No PQ KEX algorithms detected (requires OpenSSH >= 9.0 for sntrup761 or >= 9.9 for ML-KEM-768).'
+                    )}
+                  </span>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* Explicit Principals & OpenSSH Certificates Compatibility Note */}
+        <div className="p-3.5 rounded-md bg-blue-50/70 dark:bg-blue-950/30 border border-blue-200 dark:border-blue-800/70 text-xs text-blue-950 dark:text-blue-200 flex items-start gap-2.5">
+          <Info className="w-4 h-4 shrink-0 mt-0.5 text-blue-700 dark:text-blue-400" />
+          <div className="space-y-1 leading-relaxed">
+            <p className="font-medium text-blue-950 dark:text-blue-100">
+              {tr(
+                'OpenSSH-Zertifikate & Principals funktionieren uneingeschränkt',
+                'OpenSSH Certificates & Principals work without restriction'
+              )}
+            </p>
+            <p>
+              {tr(
+                'Ja — alle CA-signierten Benutzerzertifikate (*-cert.pub), Principals (-n), Gültigkeitszeiträume und Auto-Renew arbeiten 100 % unverändert mit Post-Quantum-Verschlüsselung zusammen. Post-Quantum sichert den Schlüsselaustausch (KEX / Transport-Verschlüsselung) ab, während Zertifikats-Signaturen gemäß aktuellem OpenSSH-Standard klassisch (Ed25519/ECDSA/RSA) bleiben.',
+                'Yes — all CA-signed user certificates (*-cert.pub), principals (-n), validity windows, and auto-renew work 100% unchanged with Post-Quantum encryption. Post-Quantum secures the key exchange (KEX / transport layer), while certificate signatures remain classical (Ed25519/ECDSA/RSA) per current OpenSSH standards.'
+              )}
+            </p>
           </div>
         </div>
       </section>

@@ -21,9 +21,11 @@ import type {
   MariaDbConfigPayload,
   MariaDbTestResult,
   MigrationDirection,
+  PostQuantumKexPolicy,
   RustProjectFile,
   ServerCategory,
   ServerCsvImportResponse,
+  ServerPostQuantumKex,
   ShareableUser,
   SshCommand,
   User,
@@ -377,6 +379,7 @@ export const api = {
     passkeyEnabled?: boolean;
     passkeyEnforced?: boolean;
     allowInsecureHostKey?: boolean;
+    postQuantumKex?: PostQuantumKexPolicy;
     publicUrl?: string;
   }) =>
     request<{ authSettings: AdminAuthSettings; settings: AppSettings; user: User | null }>(
@@ -505,6 +508,7 @@ export const api = {
     jumpHosts?: JumpHost[];
     pingEnabled?: boolean;
     ignoreHostKey?: boolean;
+    postQuantumKex?: ServerPostQuantumKex;
     sharedWithAll?: boolean;
     sharedWithUserIds?: string[];
   }) =>
@@ -527,6 +531,7 @@ export const api = {
       jumpHosts?: JumpHost[];
       pingEnabled?: boolean;
       ignoreHostKey?: boolean;
+      postQuantumKex?: ServerPostQuantumKex;
     }
   ) =>
     request<{ server: UserServer }>(`/api/servers/${encodeURIComponent(id)}`, {
@@ -550,6 +555,7 @@ export const api = {
     serverIds: string[];
     pingEnabled?: boolean;
     ignoreHostKey?: boolean;
+    postQuantumKex?: ServerPostQuantumKex;
     categoriesAction?: 'add' | 'remove' | 'replace';
     categories?: string[];
     sharing?: { sharedWithAll: boolean; sharedWithUserIds: string[] };
@@ -568,6 +574,7 @@ export const api = {
     content: string;
     skipDuplicates?: boolean;
     pingEnabled?: boolean;
+    postQuantumKex?: ServerPostQuantumKex;
     categories?: string[];
     sharedWithAll?: boolean;
   }) =>
@@ -750,7 +757,14 @@ export const api = {
     certificateId: string;
     targets: Array<
       | { serverId: string }
-      | { ipAddress: string; port: number; sshUser: string; ignoreHostKey?: boolean; jumpHosts?: JumpHost[] }
+      | {
+          ipAddress: string;
+          port: number;
+          sshUser: string;
+          ignoreHostKey?: boolean;
+          postQuantumKex?: ServerPostQuantumKex;
+          jumpHosts?: JumpHost[];
+        }
     >;
     passphrase?: string;
     workflowVars?: Record<string, string>;
@@ -833,6 +847,7 @@ export const api = {
     port?: number;
     sshUser?: string;
     ignoreHostKey?: boolean;
+    postQuantumKex?: ServerPostQuantumKex;
     jumpHosts?: JumpHost[];
     certificateId: string;
     passphrase?: string;
@@ -848,6 +863,7 @@ export const api = {
       certificateName: string;
       opensshAvailable: boolean;
       jumpHosts?: JumpHost[];
+      postQuantumKex?: PostQuantumKexPolicy;
     }>('/api/shell/ticket', {
       method: 'POST',
       body: JSON.stringify(payload),

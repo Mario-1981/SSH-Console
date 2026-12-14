@@ -93,6 +93,8 @@ pub struct ImportServersRequest {
     #[serde(default)]
     pub ignore_host_key: Option<bool>,
     #[serde(default)]
+    pub post_quantum_kex: Option<String>,
+    #[serde(default)]
     pub shared_with_all: Option<bool>,
     #[serde(default)]
     pub shared_with_user_ids: Option<Vec<String>>,

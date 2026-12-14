@@ -117,4 +117,20 @@ Administratoren können Passkeys unabhängig **aktivieren** und optional **erzwi
 
 ---
 
+## Post-Quantum-Verschlüsselung (SSH Key Exchange / KEX)
+
+Unter **Admin → Anmeldung & SSO** steht eine globale Richtlinie für **Post-Quantum-Hybrid-Schlüsselaustausch (KEX)** zur Verfügung, um SSH-Verbindungen gegen „Harvest Now, Decrypt Later“-Angriffe abzusichern:
+
+- **Aus (OpenSSH-Standard)**: Es wird kein globales `KexAlgorithms` vorgegeben; Benutzer können Post-Quantum optional pro Server oder in der SSH-Shell aktivieren.
+- **Bevorzugt (Hybrid PQ + Fallback)**: Verwendet bevorzugt quantensichere Hybrid-KEX-Verfahren (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) und fällt bei älteren Ziel-Servern automatisch auf klassische Verfahren (`curve25519-sha256`, `diffie-hellman-group16/18-sha512`) zurück. Kann pro Server oder in den Sammeleinstellungen überschrieben werden.
+- **Erzwungen (Nur Post-Quantum)**: Erlaubt ausschließlich Post-Quantum-Hybrid-KEX für alle Server, freien IPs und alle Hops in **Jumphost-Ketten** (`ProxyJump`). Diese globale Vorgabe kann pro Server nicht abgeschwächt werden.
+
+Das Backend erkennt automatisch über `ssh -Q kex`, welche PQ-Algorithmen der installierte OpenSSH-Client unterstützt (z. B. OpenSSH ≥ 9.9 im Alpine-3.24-Docker-Image für `mlkem768x25519-sha256`).
+
+### Funktionieren OpenSSH-Zertifikate & Principals?
+
+**Ja — uneingeschränkt.** Alle CA-signierten OpenSSH-Benutzerzertifikate (`*-cert.pub`), **Principals (`-n`)**, Gültigkeitszeiträume (`-V`) und die automatische Re-Zertifizierung funktionieren zu 100 % unverändert über Post-Quantum-verschlüsselte Verbindungen. Der Grund: Post-Quantum-KEX sichert den **Schlüsselaustausch (Transport-Verschlüsselung)** ab, während Benutzerzertifikate und Principals auf der unabhängigen Authentifizierungsschicht arbeiten (Zertifikats-Signaturen bleiben gemäß aktuellem OpenSSH-Standard klassisch: Ed25519/ECDSA/RSA).
+
+---
+
 Weiter: **[Dashboard, Auto-Ping & BMC](./dashboard-ping-bmc.html)**

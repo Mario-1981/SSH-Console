@@ -37,6 +37,7 @@ Built with a React + TypeScript frontend and a native **Rust (Axum + SQLite)** p
 - **SSH Commands, Chains, JSON Workflows & Host-Key Verification**:
   - Define reusable single commands, multi-step chains (`sleep`, `&&` vs `;`), and complex **JSON Workflows** with typed runtime `inputs` (including masked secrets), `if`/`else` branching, `loop` polling, output filters, and table/JSON/template formatting (examples in [`workflows/`](./workflows)).
   - Persistent per-user `known_hosts` tracking (`StrictHostKeyChecking=accept-new`) with automatic filtering of routine first-connect notices while surfacing real `REMOTE HOST IDENTIFICATION HAS CHANGED` alerts and one-click host-key resets.
+  - **Optional Post-Quantum SSH Key Exchange (Hybrid KEX)**: Global admin policy (`off` / `preferred` / `strict`) and per-server / custom-target override using OpenSSH hybrid post-quantum KEX (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) with automatic local `ssh -Q kex` capability detection, ProxyJump propagation, and full compatibility with OpenSSH user certificates and **Principals (`-n`)**.
 - **Automated `curl` Upload & Rotation API**: Generate personal API keys (`sshc_...`) and upload, replace, or partially rotate certificates and passphrases from scripts or cron jobs via `/api/v1/certificates/*`.
 - **Privacy, OIDC SSO, 2FA & Passkeys**:
   - **OIDC / OAuth 2.0 SSO (PKCE S256)**: Auto-discovery, optional auto-provisioning, and mandatory anti-lockout connection test before disabling local login.
