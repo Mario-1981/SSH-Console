@@ -7264,7 +7264,7 @@ async fn api_account_import(
     jar: CookieJar,
     headers: HeaderMap,
     Json(req): Json<backup::ImportUserDataRequest>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     let (user, _) = current_compliant_user(&state, &jar, &headers)?;
     if req.backup_content.trim().is_empty() {
         return Err(err_resp(
