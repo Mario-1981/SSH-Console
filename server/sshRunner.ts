@@ -120,7 +120,7 @@ export function resolveEffectivePostQuantumKex(
   targetOverride?: ServerPostQuantumKex | string | null
 ): PostQuantumKexPolicy {
   if (globalPolicy === 'strict') return 'strict';
-  if (targetOverride === 'strict' || targetOverride === 'preferred' || targetOverride === 'off') {
+  if (targetOverride === 'strict' || targetOverride === 'preferred') {
     return targetOverride;
   }
   return globalPolicy;
@@ -134,9 +134,6 @@ export function resolveKexAlgorithmsOption(mode: PostQuantumKexPolicy): {
   ok: false;
   error: string;
 } {
-  if (mode === 'off') {
-    return { ok: true, liveKexOption: null, displayKexOption: null };
-  }
   const caps = getOpenSshPqCapabilities();
   if (mode === 'strict') {
     if (caps.sshAvailable && caps.supportedPqKex.length === 0) {
@@ -410,7 +407,7 @@ export async function executeSshCommand(params: {
   const isWorkflow = params.command.kind === 'workflow';
   const jumpHosts = Array.isArray(params.jumpHosts) ? params.jumpHosts : [];
   const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
-  const pqMode: PostQuantumKexPolicy = params.postQuantumKex || 'off';
+  const pqMode: PostQuantumKexPolicy = params.postQuantumKex || 'preferred';
   const kexResolution = resolveKexAlgorithmsOption(pqMode);
   const displayKexArgs =
     kexResolution.ok && kexResolution.displayKexOption
@@ -728,15 +725,11 @@ export async function executeSshCommand(params: {
       : [
           `  · Anmeldemodus: Klassische Public-Key-Authentifizierung (authorized_keys, ohne zertifikat-cert.pub)`,
         ]),
-    ...(pqMode !== 'off'
-      ? [
-          `  · Post-Quantum-KEX: ${
-            pqMode === 'strict'
-              ? 'Erzwungen (Nur PQ-Hybrid: ML-KEM-768 / sntrup761 + X25519)'
-              : 'Bevorzugt (PQ-Hybrid mit klassischem Fallback)'
-          }${hasCert ? ' · Zertifikat & Principals vollständig kompatibel' : ''}`,
-        ]
-      : []),
+    `  · Post-Quantum-KEX: ${
+      pqMode === 'strict'
+        ? 'Erzwungen (Nur PQ-Hybrid: ML-KEM-768 / sntrup761 + X25519)'
+        : 'Bevorzugt (PQ-Hybrid mit klassischem Fallback)'
+    }${hasCert ? ' · Zertifikat & Principals vollständig kompatibel' : ''}`,
     ...(jumpHosts.length > 0
       ? [
           `  · Jumphost-Kette (${jumpHosts.length} ${jumpHosts.length === 1 ? 'Hop' : 'Hops'}): ${jumpRouteDisplay}`,
@@ -816,7 +809,7 @@ export async function executeSshCommand(params: {
 
   const failedValidation = hasCert && (meta.isExpired || meta.isNotYetValid || !principalAllowed);
 
-  const simulatedKex = pqMode === 'off' ? 'curve25519-sha256' : 'mlkem768x25519-sha256';
+  const simulatedKex = 'mlkem768x25519-sha256';
 
   return {
     mode: 'sandbox-dry-run',

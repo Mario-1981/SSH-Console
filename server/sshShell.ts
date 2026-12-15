@@ -320,7 +320,7 @@ async function runSandboxPreviewShell(
       ? `${jumpHosts.map((h) => formatJumpHostEndpoint(h)).join(' -> ')} -> ${ticket.sshUser}@${ticket.ipAddress}:${ticket.port}`
       : '';
 
-  const pqMode: PostQuantumKexPolicy = ticket.postQuantumKex || 'off';
+  const pqMode: PostQuantumKexPolicy = ticket.postQuantumKex || 'preferred';
   const kexResolution = resolveKexAlgorithmsOption(pqMode);
   const displayKexArgs =
     kexResolution.ok && kexResolution.displayKexOption
@@ -362,7 +362,7 @@ async function runSandboxPreviewShell(
     certificateName: certificate.name,
   });
 
-  const simulatedKex = pqMode === 'off' ? 'curve25519-sha256' : 'mlkem768x25519-sha256';
+  const simulatedKex = 'mlkem768x25519-sha256';
   sendJson(ws, {
     type: 'kex',
     negotiatedKex: simulatedKex,
@@ -380,15 +380,11 @@ async function runSandboxPreviewShell(
     ...(jumpHosts.length > 0
       ? [`Jumphost-Pfad: \x1b[36m${jumpRouteDisplay}\x1b[0m`]
       : []),
-    ...(pqMode !== 'off'
-      ? [
-          `Post-Quantum:  \x1b[32m${
-            pqMode === 'strict'
-              ? 'Erzwungen (Nur ML-KEM-768 / sntrup761 + X25519)'
-              : 'Bevorzugt (PQ-Hybrid mit Fallback)'
-          }\x1b[0m`,
-        ]
-      : []),
+    `Post-Quantum:  \x1b[32m${
+      pqMode === 'strict'
+        ? 'Erzwungen (Nur ML-KEM-768 / sntrup761 + X25519)'
+        : 'Bevorzugt (PQ-Hybrid mit Fallback)'
+    }\x1b[0m`,
     `Zertifikat:    ${certificate.name} (${hasCert ? '3-Dateien-Verbund' : '2-Dateien-Schlüsselpaar'})`,
     `Fingerabdruck: ${meta.pubKeyFingerprint || '—'}`,
     ...(hasCert
@@ -469,7 +465,7 @@ function startLiveOpenSshShell(
   const hasCert = Boolean(certificate.certContent && certificate.certContent.trim());
   const jumpHosts = Array.isArray(ticket.jumpHosts) ? ticket.jumpHosts : [];
   const proxyJumpSpec = formatProxyJumpSpec(jumpHosts);
-  const pqMode: PostQuantumKexPolicy = ticket.postQuantumKex || 'off';
+  const pqMode: PostQuantumKexPolicy = ticket.postQuantumKex || 'preferred';
   const kexResolution = resolveKexAlgorithmsOption(pqMode);
   const displayKexArgs =
     kexResolution.ok && kexResolution.displayKexOption

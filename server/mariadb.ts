@@ -582,7 +582,7 @@ function serializeSettingsRows(settings: AppSettings): Array<[string, string]> {
     ['passkey_enabled', settings.passkeyEnabled ? '1' : '0'],
     ['passkey_enforced', settings.passkeyEnforced ? '1' : '0'],
     ['allow_insecure_host_key', settings.allowInsecureHostKey ? '1' : '0'],
-    ['post_quantum_kex', settings.postQuantumKex || 'off'],
+    ['post_quantum_kex', settings.postQuantumKex || 'preferred'],
     ['public_url', settings.publicUrl],
     ['max_background_jobs', String(settings.maxBackgroundJobs)],
   ];
@@ -639,7 +639,7 @@ function deserializeSettingsRows(rows: RowDataPacket[], defaults: AppSettings): 
     allowInsecureHostKey: boolVal('allow_insecure_host_key', defaults.allowInsecureHostKey),
     postQuantumKex: (() => {
       const v = map.get('post_quantum_kex');
-      return v === 'strict' || v === 'preferred' || v === 'off' ? v : defaults.postQuantumKex;
+      return v === 'strict' ? 'strict' : 'preferred';
     })(),
     publicUrl: map.get('public_url') || '',
     maxBackgroundJobs: intVal('max_background_jobs', defaults.maxBackgroundJobs),
@@ -1236,9 +1236,7 @@ export async function readSchemaFromMariaDb(
         pingEnabled: Array.isArray(jumpHosts) && jumpHosts.length > 0 ? false : Boolean(r.ping_enabled),
         ignoreHostKey: Boolean(r.ignore_host_key),
         postQuantumKex:
-          r.post_quantum_kex === 'strict' ||
-          r.post_quantum_kex === 'preferred' ||
-          r.post_quantum_kex === 'off'
+          r.post_quantum_kex === 'strict' || r.post_quantum_kex === 'preferred'
             ? r.post_quantum_kex
             : 'default',
         lastKexAlgorithm: r.last_kex_algorithm ? String(r.last_kex_algorithm) : null,

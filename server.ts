@@ -1699,10 +1699,10 @@ async function startServer() {
             body.postQuantumKex !== 'strict'
           ) {
             throw new Error(
-              'Ungültiger Wert für Post-Quantum-Verschlüsselung (erlaubt: off, preferred, strict).'
+              'Ungültiger Wert für Post-Quantum-Verschlüsselung (erlaubt: preferred, strict).'
             );
           }
-          return body.postQuantumKex as PostQuantumKexPolicy;
+          return normalizePostQuantumKexPolicy(body.postQuantumKex);
         })(),
         publicUrl: typeof body.publicUrl === 'string' ? body.publicUrl : undefined,
       });
@@ -2088,7 +2088,7 @@ async function startServer() {
         postQuantumKex !== 'strict'
       ) {
         res.status(400).json({
-          error: 'Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).',
+          error: 'Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).',
         });
         return;
       }
@@ -2267,11 +2267,11 @@ async function startServer() {
       postQuantumKex === 'off' ||
       postQuantumKex === 'preferred' ||
       postQuantumKex === 'strict'
-        ? (postQuantumKex as ServerPostQuantumKex)
+        ? normalizeServerPostQuantumKex(postQuantumKex)
         : undefined;
     if (postQuantumKex !== undefined && !validPq) {
       res.status(400).json({
-        error: 'Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).',
+        error: 'Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).',
       });
       return;
     }
@@ -2404,7 +2404,7 @@ async function startServer() {
         postQuantumKex !== 'strict'
       ) {
         res.status(400).json({
-          error: 'Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).',
+          error: 'Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).',
         });
         return;
       }
@@ -2423,7 +2423,7 @@ async function startServer() {
           ignoreHostKey: typeof ignoreHostKey === 'boolean' ? ignoreHostKey : undefined,
           postQuantumKex:
             postQuantumKex !== undefined
-              ? (postQuantumKex as ServerPostQuantumKex)
+              ? normalizeServerPostQuantumKex(postQuantumKex)
               : undefined,
         });
         if (hasJumpHosts(updated)) {

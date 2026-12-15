@@ -500,16 +500,16 @@ export function normalizeJumpHosts(
   return result;
 }
 
-export type PostQuantumKexPolicy = 'off' | 'preferred' | 'strict';
+export type PostQuantumKexPolicy = 'preferred' | 'strict';
 export type ServerPostQuantumKex = 'default' | PostQuantumKexPolicy;
 
 export function normalizePostQuantumKexPolicy(raw: unknown): PostQuantumKexPolicy {
-  if (raw === 'strict' || raw === 'preferred' || raw === 'off') return raw;
-  return 'off';
+  if (raw === 'strict') return 'strict';
+  return 'preferred';
 }
 
 export function normalizeServerPostQuantumKex(raw: unknown): ServerPostQuantumKex {
-  if (raw === 'strict' || raw === 'preferred' || raw === 'off' || raw === 'default') return raw;
+  if (raw === 'strict' || raw === 'preferred' || raw === 'default') return raw;
   return 'default';
 }
 
@@ -769,7 +769,7 @@ function emptyDb(): DatabaseSchema {
       passkeyEnabled: false,
       passkeyEnforced: false,
       allowInsecureHostKey: false,
-      postQuantumKex: 'off',
+      postQuantumKex: 'preferred',
       publicUrl: '',
       maxBackgroundJobs: 5,
     },

@@ -121,8 +121,7 @@ Administrators can independently **enable** and optionally **enforce** Passkeys:
 
 Under **Admin → Authentication & SSO**, administrators can configure a global policy for **Post-Quantum Hybrid Key Exchange (KEX)** to protect SSH traffic against Harvest-Now-Decrypt-Later attacks:
 
-- **Off (OpenSSH Default)**: No global `KexAlgorithms` option is forced; users may still opt in per server or in the SSH Shell.
-- **Preferred (Hybrid PQ + Fallback)**: Prefers quantum-safe hybrid KEX algorithms (`mlkem768x25519-sha256`, `sntrup761x25519-sha512`) and automatically falls back to classical algorithms (`curve25519-sha256`, `diffie-hellman-group16/18-sha512`) for legacy targets. Can be overridden per server or via bulk settings.
+- **Preferred (Hybrid PQ + Fallback · Default)**: Prefers quantum-safe hybrid KEX algorithms (`mlkem768x25519-sha256`, `sntrup761x25519-sha512` — matching modern OpenSSH defaults) and automatically falls back to classical algorithms (`curve25519-sha256`, `diffie-hellman-group16/18-sha512`) for legacy targets. Can be tightened to Strict per server or via bulk settings.
 - **Strict (Post-Quantum Only)**: Allows exclusively post-quantum hybrid KEX across all servers, ad-hoc IPs, and every hop in **ProxyJump chains**. Globally binding — cannot be weakened per server.
 
 Both backends dynamically probe `ssh -Q kex` on the host to intersect configured policies with locally supported OpenSSH algorithms (the Alpine 3.24 Docker image ships OpenSSH 9.9+ with full `mlkem768x25519-sha256` support).

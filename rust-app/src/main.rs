@@ -2479,10 +2479,10 @@ async fn api_create_server(
             if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
-                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                    "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            trimmed
+            ssh::normalize_server_pq_policy(trimmed)
         }
         None => "default",
     };
@@ -2597,10 +2597,10 @@ async fn api_import_servers(
             if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
-                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                    "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            trimmed
+            ssh::normalize_server_pq_policy(trimmed)
         }
         None => "default",
     };
@@ -2779,10 +2779,10 @@ async fn api_update_server(
             if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
-                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                    "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            trimmed.to_string()
+            ssh::normalize_server_pq_policy(trimmed).to_string()
         }
         None => existing.post_quantum_kex,
     };
@@ -2941,10 +2941,10 @@ async fn api_bulk_update_servers(
             if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
-                    "Ungültige Post-Quantum-Option (erlaubt: default, off, preferred, strict).",
+                    "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            Some(trimmed)
+            Some(ssh::normalize_server_pq_policy(trimmed))
         }
         None => None,
     };

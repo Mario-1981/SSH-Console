@@ -623,7 +623,7 @@ impl Database {
             post_quantum_kex: crate::ssh::normalize_global_pq_policy(&Self::setting_str_locked(
                 conn,
                 "post_quantum_kex",
-                "off",
+                "preferred",
             ))
             .to_string(),
             public_url: Self::setting_str_locked(conn, "public_url", ""),
@@ -3748,7 +3748,7 @@ impl Database {
                 passkey_enabled: false,
                 passkey_enforced: false,
                 allow_insecure_host_key: false,
-                post_quantum_kex: "off".into(),
+                post_quantum_kex: "preferred".into(),
                 public_url: String::new(),
             };
         };
@@ -3920,9 +3920,9 @@ impl Database {
         if let Some(ref v) = patch.post_quantum_kex {
             let trimmed = v.trim();
             if !matches!(trimmed, "off" | "preferred" | "strict") {
-                return Err("Ungültige Post-Quantum-Richtlinie (erlaubt: off, preferred, strict).".into());
+                return Err("Ungültige Post-Quantum-Richtlinie (erlaubt: preferred, strict).".into());
             }
-            s.post_quantum_kex = trimmed.to_string();
+            s.post_quantum_kex = crate::ssh::normalize_global_pq_policy(trimmed).to_string();
         }
         if let Some(ref v) = patch.public_url {
             s.public_url = Self::normalize_public_url(v)?;
@@ -5902,7 +5902,7 @@ impl Database {
             Self::set_setting_locked(
                 &conn,
                 "post_quantum_kex",
-                crate::ssh::normalize_global_pq_policy(&get_s("postQuantumKex", "off")),
+                crate::ssh::normalize_global_pq_policy(&get_s("postQuantumKex", "preferred")),
             )?;
             Self::set_setting_locked(&conn, "public_url", &get_s("publicUrl", ""))?;
 

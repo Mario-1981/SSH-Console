@@ -101,7 +101,7 @@ export interface UserSecurityStatus {
   passkeys: WebAuthnCredentialItem[];
 }
 
-export type PostQuantumKexPolicy = 'off' | 'preferred' | 'strict';
+export type PostQuantumKexPolicy = 'preferred' | 'strict';
 export type ServerPostQuantumKex = 'default' | PostQuantumKexPolicy;
 
 export interface SshPqCapabilities {

@@ -62,7 +62,7 @@ export function BulkServersDialog({
   currentUserId,
   users,
   allowInsecureHostKey,
-  globalPostQuantumKex = 'off',
+  globalPostQuantumKex = 'preferred',
   selectableCategories,
   initialFocus = 'all',
   onCreateCategory,
@@ -410,12 +410,11 @@ export function BulkServersDialog({
                 </span>
               )}
             </div>
-            <div className="grid grid-cols-2 sm:grid-cols-5 gap-2">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {(
                 [
                   { id: 'unchanged' as PqBulkMode, label: tr('Unverändert', 'Unchanged') },
                   { id: 'default' as PqBulkMode, label: tr('Global', 'Global') },
-                  { id: 'off' as PqBulkMode, label: tr('Aus', 'Off') },
                   { id: 'preferred' as PqBulkMode, label: tr('Bevorzugt', 'Preferred') },
                   { id: 'strict' as PqBulkMode, label: tr('Erzwungen', 'Strict') },
                 ] as const

@@ -103,8 +103,7 @@ pub fn get_openssh_pq_capabilities() -> &'static OpenSshPqCapabilities {
 pub fn normalize_global_pq_policy(raw: &str) -> &'static str {
     match raw.trim() {
         "strict" => "strict",
-        "preferred" => "preferred",
-        _ => "off",
+        _ => "preferred",
     }
 }
 
@@ -112,7 +111,6 @@ pub fn normalize_server_pq_policy(raw: &str) -> &'static str {
     match raw.trim() {
         "strict" => "strict",
         "preferred" => "preferred",
-        "off" => "off",
         _ => "default",
     }
 }
@@ -126,7 +124,6 @@ pub fn resolve_effective_pq_policy(global_policy: &str, target_override: Option<
         match ov.trim() {
             "strict" => return "strict",
             "preferred" => return "preferred",
-            "off" => return "off",
             _ => {}
         }
     }
@@ -135,7 +132,6 @@ pub fn resolve_effective_pq_policy(global_policy: &str, target_override: Option<
 
 pub fn resolve_kex_algorithms_option(mode: &str) -> Result<Option<String>, String> {
     match normalize_global_pq_policy(mode) {
-        "off" => Ok(None),
         "strict" => {
             let caps = get_openssh_pq_capabilities();
             if caps.supported_pq_kex.is_empty() {
@@ -146,7 +142,7 @@ pub fn resolve_kex_algorithms_option(mode: &str) -> Result<Option<String>, Strin
             }
             Ok(Some(caps.supported_pq_kex.join(",")))
         }
-        "preferred" => {
+        _ => {
             let caps = get_openssh_pq_capabilities();
             if caps.supported_pq_kex.is_empty() {
                 return Ok(None);
@@ -155,7 +151,6 @@ pub fn resolve_kex_algorithms_option(mode: &str) -> Result<Option<String>, Strin
             list.extend(caps.supported_classical_fallback.iter().cloned());
             Ok(Some(list.join(",")))
         }
-        _ => Ok(None),
     }
 }
 

@@ -168,7 +168,6 @@ function SshShellTabPane({
   const [activeTargetLabel, setActiveTargetLabel] = useState<string>('');
   const [activeJumpHosts, setActiveJumpHosts] = useState<JumpHost[]>([]);
   const [activeCertLabel, setActiveCertLabel] = useState<string>('');
-  const [activePqPolicy, setActivePqPolicy] = useState<PostQuantumKexPolicy | null>(null);
   const [activeNegotiatedKex, setActiveNegotiatedKex] = useState<string | null>(null);
   const [activePqActive, setActivePqActive] = useState<boolean | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
@@ -480,7 +479,6 @@ function SshShellTabPane({
     const attemptId = ++connectAttemptRef.current;
     setActiveNegotiatedKex(null);
     setActivePqActive(null);
-    setActivePqPolicy(null);
     setConnState('connecting');
 
     const term = termRef.current;
@@ -526,7 +524,6 @@ function SshShellTabPane({
       );
       setActiveJumpHosts(resolvedJumpHosts);
       setActiveCertLabel(ticketRes.certificateName);
-      setActivePqPolicy(ticketRes.postQuantumKex ?? 'off');
 
       if (term) {
         term.reset();
@@ -535,11 +532,7 @@ function SshShellTabPane({
             ? ` via ${formatJumpChainCompact(resolvedJumpHosts)}`
             : '';
         const pqSuffix =
-          ticketRes.postQuantumKex === 'strict'
-            ? ' [PQ Strict]'
-            : ticketRes.postQuantumKex === 'preferred'
-              ? ' [PQ Preferred]'
-              : '';
+          ticketRes.postQuantumKex === 'strict' ? ' [PQ Strict]' : ' [PQ Preferred]';
         term.writeln(
           `\x1b[90mVerbinde zu ${ticketRes.sshUser}@${ticketRes.targetIp}:${ticketRes.targetPort}${jumpSuffix}${pqSuffix} (${ticketRes.certificateName})...\x1b[0m`
         );
@@ -1084,14 +1077,10 @@ function SshShellTabPane({
                     className="px-2 py-0.5 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded focus:outline-none focus:ring-2 focus:ring-blue-600 disabled:opacity-50"
                   >
                     <option value="default">
-                      {tr(
-                        `Global (${globalPostQuantumKex === 'preferred' ? 'Bevorzugt' : 'Aus'})`,
-                        `Global (${globalPostQuantumKex === 'preferred' ? 'Preferred' : 'Off'})`
-                      )}
+                      {tr('Global (Bevorzugt)', 'Global (Preferred)')}
                     </option>
                     <option value="preferred">{tr('Bevorzugt', 'Preferred')}</option>
                     <option value="strict">{tr('Erzwungen', 'Strict')}</option>
-                    <option value="off">{tr('Aus', 'Off')}</option>
                   </select>
                 )}
               </div>
@@ -1137,10 +1126,9 @@ function SshShellTabPane({
                 const effPq: PostQuantumKexPolicy =
                   globalPostQuantumKex === 'strict'
                     ? 'strict'
-                    : selectedServer?.postQuantumKex && selectedServer.postQuantumKex !== 'default'
-                      ? selectedServer.postQuantumKex
-                      : globalPostQuantumKex;
-                if (effPq === 'off') return null;
+                    : selectedServer?.postQuantumKex === 'strict'
+                      ? 'strict'
+                      : 'preferred';
                 return (
                   <span className="inline-flex items-center gap-1 text-xs font-medium text-blue-800 dark:text-blue-300">
                     <Atom className="w-3.5 h-3.5 shrink-0 text-blue-700 dark:text-blue-400" />
@@ -1237,7 +1225,7 @@ function SshShellTabPane({
                     <span>{tr('PQ aktiv', 'PQ active')}</span>
                     <span className="hidden xl:inline text-emerald-400/90">· {activeNegotiatedKex}</span>
                   </span>
-                ) : activePqPolicy === 'preferred' || activePqPolicy === 'strict' ? (
+                ) : (
                   <span
                     title={tr(
                       `Klassischer Fallback aktiv (${activeNegotiatedKex}) – Zielserver unterstützt keinen Post-Quantum-KEX (erforderlich: OpenSSH >= 8.5 / 9.9 auf dem Zielserver).`,
@@ -1248,17 +1236,6 @@ function SshShellTabPane({
                     <AlertTriangle className="w-3 h-3 shrink-0 text-amber-400" />
                     <span>{tr('Klassisch (Fallback)', 'Classical (Fallback)')}</span>
                     <span className="hidden xl:inline text-amber-400/90">· {activeNegotiatedKex}</span>
-                  </span>
-                ) : (
-                  <span
-                    title={tr(
-                      `Ausgehandelter SSH-KEX: ${activeNegotiatedKex} (klassisch, PQ deaktiviert)`,
-                      `Negotiated SSH KEX: ${activeNegotiatedKex} (classical, PQ disabled)`
-                    )}
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-700 bg-slate-800/90 text-slate-300 font-mono text-[11px] shrink-0"
-                  >
-                    <span>{tr('Klassisch', 'Classical')}</span>
-                    <span className="hidden xl:inline text-slate-400">· {activeNegotiatedKex}</span>
                   </span>
                 )}
               </>
@@ -1361,7 +1338,7 @@ export function SshShellView({
   isVisible = true,
   opensshAvailable,
   allowInsecureHostKey = false,
-  globalPostQuantumKex = 'off',
+  globalPostQuantumKex = 'preferred',
   servers,
   certificates,
   onNavigate,

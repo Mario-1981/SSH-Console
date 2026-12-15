@@ -63,7 +63,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [passkeyEnabled, setPasskeyEnabled] = useState(false);
   const [passkeyEnforced, setPasskeyEnforced] = useState(false);
   const [allowInsecureHostKey, setAllowInsecureHostKey] = useState(false);
-  const [postQuantumKex, setPostQuantumKex] = useState<PostQuantumKexPolicy>('off');
+  const [postQuantumKex, setPostQuantumKex] = useState<PostQuantumKexPolicy>('preferred');
   const [sshCapabilities, setSshCapabilities] = useState<SshPqCapabilities | null>(null);
   const [publicUrl, setPublicUrl] = useState('');
   const [hostKeyStats, setHostKeyStats] = useState<{ totalEntries: number; userFiles: number } | null>(null);
@@ -93,11 +93,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
     setPasskeyEnabled(a.passkeyEnabled);
     setPasskeyEnforced(a.passkeyEnforced);
     setAllowInsecureHostKey(Boolean(a.allowInsecureHostKey));
-    setPostQuantumKex(
-      a.postQuantumKex === 'preferred' || a.postQuantumKex === 'strict'
-        ? a.postQuantumKex
-        : 'off'
-    );
+    setPostQuantumKex(a.postQuantumKex === 'strict' ? 'strict' : 'preferred');
     setSshCapabilities(a.sshCapabilities ?? null);
     setPublicUrl(a.publicUrl || '');
     setCallbackUrl(a.callbackUrl);
@@ -986,23 +982,18 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
           </div>
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
           {(
             [
               {
-                value: 'off' as PostQuantumKexPolicy,
-                title: tr('Aus (OpenSSH-Standard)', 'Off (OpenSSH Default)'),
-                desc: tr(
-                  'Kein globaler KEX erzwungen. OpenSSH nutzt seine Systemvorgabe; Benutzer können Post-Quantum optional pro Server aktivieren.',
-                  'No global KEX enforced. OpenSSH uses its system default; users may opt into post-quantum per server.'
-                ),
-              },
-              {
                 value: 'preferred' as PostQuantumKexPolicy,
-                title: tr('Bevorzugt (Hybrid PQ + Fallback)', 'Preferred (Hybrid PQ + Fallback)'),
+                title: tr(
+                  'Bevorzugt (Hybrid PQ + Fallback · Standard)',
+                  'Preferred (Hybrid PQ + Fallback · Default)'
+                ),
                 desc: tr(
-                  'Handelt bevorzugt ML-KEM-768 oder sntrup761 aus und fällt bei älteren Ziel-Servern automatisch auf Curve25519 / DH zurück. Pro Server überschreibbar.',
-                  'Prefers ML-KEM-768 or sntrup761 and automatically falls back to Curve25519 / DH on legacy targets. Can be overridden per server.'
+                  'Handelt bevorzugt ML-KEM-768 oder sntrup761 aus (entspricht modernem OpenSSH-Standard) und fällt bei älteren Ziel-Servern automatisch auf Curve25519 / DH zurück. Pro Server verschärfbar.',
+                  'Prefers ML-KEM-768 or sntrup761 (matching modern OpenSSH defaults) and automatically falls back to Curve25519 / DH on legacy targets. Can be tightened per server.'
                 ),
               },
               {

@@ -208,7 +208,7 @@ pub struct AuthPolicySettings {
     pub passkey_enabled: bool,
     pub passkey_enforced: bool,
     pub allow_insecure_host_key: bool,
-    pub post_quantum_kex: String, // "off" | "preferred" | "strict"
+    pub post_quantum_kex: String, // "preferred" | "strict"
     pub public_url: String,
 }
 
@@ -315,7 +315,7 @@ pub struct UserServer {
     pub ping_enabled: bool,
     pub ignore_host_key: bool,
     #[serde(default = "default_server_post_quantum_kex", alias = "post_quantum_kex")]
-    pub post_quantum_kex: String, // "default" | "off" | "preferred" | "strict"
+    pub post_quantum_kex: String, // "default" | "preferred" | "strict"
     #[serde(default)]
     pub last_kex_algorithm: Option<String>,
     #[serde(default)]
