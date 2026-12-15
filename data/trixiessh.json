@@ -23,6 +23,7 @@
     "passkeyEnabled": false,
     "passkeyEnforced": false,
     "allowInsecureHostKey": false,
+    "postQuantumKex": "preferred",
     "publicUrl": "",
     "maxBackgroundJobs": 5
   },
@@ -54,8 +55,8 @@
         "viewOwnLogs": true,
         "caSigningAssignments": []
       },
-      "createdAt": "2026-11-26T04:45:40.896Z",
-      "updatedAt": "2026-11-26T04:45:40.896Z"
+      "createdAt": "2026-12-15T08:22:29.602Z",
+      "updatedAt": "2026-12-15T08:22:29.602Z"
     },
     {
       "id": "user",
@@ -165,7 +166,11 @@
       "lastOnlineAt": null,
       "sharedWithAll": false,
       "sharedWithUserIds": [],
-      "createdAt": "2026-11-26T04:47:09.577Z"
+      "createdAt": "2026-11-26T04:47:09.577Z",
+      "jumpHosts": [],
+      "postQuantumKex": "default",
+      "lastKexAlgorithm": null,
+      "lastKexAt": null
     }
   ],
   "serverCategories": [],

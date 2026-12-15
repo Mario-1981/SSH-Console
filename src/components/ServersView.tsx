@@ -106,6 +106,7 @@ export function ServersView({
   const [saving, setSaving] = useState(false);
   const [togglingPingId, setTogglingPingId] = useState<string | null>(null);
   const [togglingHostKeyId, setTogglingHostKeyId] = useState<string | null>(null);
+  const [updatingPqId, setUpdatingPqId] = useState<string | null>(null);
   const [resettingHostKeyId, setResettingHostKeyId] = useState<string | null>(null);
   const [togglingGlobalHostKey, setTogglingGlobalHostKey] = useState(false);
   const [confirmClearAllHostKeys, setConfirmClearAllHostKeys] = useState(false);
@@ -253,6 +254,17 @@ export function ServersView({
       serverIds: selectedServerIds,
       ...payload,
     });
+    if (editingId && selectedServerIds.includes(editingId)) {
+      if (payload.postQuantumKex !== undefined) {
+        setPostQuantumKex(payload.postQuantumKex);
+      }
+      if (payload.ignoreHostKey !== undefined) {
+        setIgnoreHostKey(payload.ignoreHostKey);
+      }
+      if (payload.pingEnabled !== undefined && jumpHosts.length === 0) {
+        setPingEnabled(payload.pingEnabled);
+      }
+    }
     await Promise.all([onRefresh(), loadCategories()]);
     setNotice(
       tr(
@@ -569,6 +581,38 @@ export function ServersView({
       );
     } finally {
       setTogglingHostKeyId(null);
+    }
+  }
+
+  async function handleSetServerPostQuantumKex(srv: UserServer, next: ServerPostQuantumKex) {
+    setUpdatingPqId(srv.id);
+    setError(null);
+    setNotice(null);
+    try {
+      await api.updateServer(srv.id, { postQuantumKex: next });
+      if (editingId === srv.id) {
+        setPostQuantumKex(next);
+      }
+      await onRefresh();
+      if (next === 'default') {
+        setNotice(
+          tr(
+            `Post-Quantum SSH-KEX für „${srv.label}“ auf Globalvorgabe (${globalPostQuantumKex === 'strict' ? 'Erzwungen' : 'Bevorzugt'}) zurückgesetzt.`,
+            `Post-Quantum SSH KEX for "${srv.label}" reset to global default (${globalPostQuantumKex === 'strict' ? 'Strict' : 'Preferred'}).`
+          )
+        );
+      }
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : tr(
+              'Post-Quantum-Einstellung konnte nicht geändert werden.',
+              'Could not update Post-Quantum setting.'
+            )
+      );
+    } finally {
+      setUpdatingPqId(null);
     }
   }
 
@@ -1188,7 +1232,7 @@ export function ServersView({
               id="srv-pq-kex"
               value={postQuantumKex}
               onChange={(e) => setPostQuantumKex(e.target.value as ServerPostQuantumKex)}
-              className="px-2.5 py-1 text-xs bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+              className="px-2.5 py-1 text-xs text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             >
               <option value="default">
                 {tr(
@@ -1203,7 +1247,17 @@ export function ServersView({
                 {tr('Erzwungen (Nur Post-Quantum)', 'Strict (Post-Quantum Only)')}
               </option>
             </select>
-            {globalPostQuantumKex === 'strict' && postQuantumKex !== 'strict' && (
+            {postQuantumKex !== 'default' && (
+              <button
+                type="button"
+                onClick={() => setPostQuantumKex('default')}
+                className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-slate-700 dark:text-slate-300 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 rounded-md transition-colors cursor-pointer"
+              >
+                <RotateCcw className="w-3 h-3 shrink-0" />
+                <span>{tr('Auf Globalvorgabe zurücksetzen', 'Reset to global default')}</span>
+              </button>
+            )}
+            {globalPostQuantumKex === 'strict' && postQuantumKex === 'preferred' && (
               <span className="text-[11px] text-blue-700 dark:text-blue-400">
                 {tr(
                   'Hinweis: Global vom Admin auf „Erzwungen“ festgelegt – gilt für alle Verbindungen.',
@@ -1750,28 +1804,93 @@ export function ServersView({
                           )}
 
                           {(() => {
-                            const effPq: PostQuantumKexPolicy =
-                              globalPostQuantumKex === 'strict'
-                                ? 'strict'
-                                : srv.postQuantumKex === 'strict'
-                                  ? 'strict'
-                                  : 'preferred';
+                            const srvPq: ServerPostQuantumKex =
+                              srv.postQuantumKex === 'strict' || srv.postQuantumKex === 'preferred'
+                                ? srv.postQuantumKex
+                                : 'default';
                             const lastKex = srv.lastKexAlgorithm?.trim() || '';
                             const lastKexIsPq = isPostQuantumKexAlgorithm(lastKex);
                             const lastKexTime = srv.lastKexAt ? formatDateTime(srv.lastKexAt) : '';
 
                             return (
                               <>
-                                {effPq === 'strict' && (
+                                {srvPq === 'strict' && (
                                   <span
                                     title={tr(
-                                      'Richtlinie: Post-Quantum SSH-KEX erzwungen (ML-KEM-768 / sntrup761)',
-                                      'Policy: Post-Quantum SSH KEX strictly enforced (ML-KEM-768 / sntrup761)'
+                                      'IP-Vorgabe: Post-Quantum SSH-KEX erzwungen (ML-KEM-768 / sntrup761)',
+                                      'Per-IP override: Post-Quantum SSH KEX strictly enforced (ML-KEM-768 / sntrup761)'
                                     )}
                                     className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border text-blue-900 dark:text-blue-200 bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800/70"
                                   >
                                     <Atom className="w-3 h-3 shrink-0 text-blue-700 dark:text-blue-400" />
-                                    <span>PQ Strict</span>
+                                    <span>{tr('PQ Strict (IP)', 'PQ Strict (IP)')}</span>
+                                    {isOwner && canManageServers && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleSetServerPostQuantumKex(srv, 'default')}
+                                        disabled={updatingPqId === srv.id}
+                                        title={tr(
+                                          `Auf Globalvorgabe (${globalPostQuantumKex === 'strict' ? 'Erzwungen' : 'Bevorzugt'}) zurücksetzen`,
+                                          `Reset to global default (${globalPostQuantumKex === 'strict' ? 'Strict' : 'Preferred'})`
+                                        )}
+                                        aria-label={tr(
+                                          `Post-Quantum SSH-KEX für ${srv.label} auf Globalvorgabe zurücksetzen`,
+                                          `Reset Post-Quantum SSH KEX for ${srv.label} to global default`
+                                        )}
+                                        className="ml-0.5 p-0.5 -mr-0.5 rounded hover:bg-blue-200/70 dark:hover:bg-blue-800/60 text-blue-700 dark:text-blue-300 disabled:opacity-40 cursor-pointer"
+                                      >
+                                        <X className="w-2.5 h-2.5" />
+                                      </button>
+                                    )}
+                                  </span>
+                                )}
+                                {srvPq === 'preferred' && (
+                                  <span
+                                    title={
+                                      globalPostQuantumKex === 'strict'
+                                        ? tr(
+                                            'IP-Vorgabe: Bevorzugt (wird aktuell von globaler Admin-Vorgabe „Erzwungen“ überschrieben)',
+                                            'Per-IP override: Preferred (currently overridden by global admin "Strict" policy)'
+                                          )
+                                        : tr(
+                                            'IP-Vorgabe: Post-Quantum SSH-KEX bevorzugt (Hybrid PQ + Fallback)',
+                                            'Per-IP override: Post-Quantum SSH KEX preferred (Hybrid PQ + Fallback)'
+                                          )
+                                    }
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800/80 border-slate-300 dark:border-slate-700"
+                                  >
+                                    <Atom className="w-3 h-3 shrink-0 text-blue-700 dark:text-blue-400" />
+                                    <span>{tr('PQ Bevorzugt (IP)', 'PQ Preferred (IP)')}</span>
+                                    {isOwner && canManageServers && (
+                                      <button
+                                        type="button"
+                                        onClick={() => void handleSetServerPostQuantumKex(srv, 'default')}
+                                        disabled={updatingPqId === srv.id}
+                                        title={tr(
+                                          `Auf Globalvorgabe (${globalPostQuantumKex === 'strict' ? 'Erzwungen' : 'Bevorzugt'}) zurücksetzen`,
+                                          `Reset to global default (${globalPostQuantumKex === 'strict' ? 'Strict' : 'Preferred'})`
+                                        )}
+                                        aria-label={tr(
+                                          `Post-Quantum SSH-KEX für ${srv.label} auf Globalvorgabe zurücksetzen`,
+                                          `Reset Post-Quantum SSH KEX for ${srv.label} to global default`
+                                        )}
+                                        className="ml-0.5 p-0.5 -mr-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 disabled:opacity-40 cursor-pointer"
+                                      >
+                                        <X className="w-2.5 h-2.5" />
+                                      </button>
+                                    )}
+                                  </span>
+                                )}
+                                {srvPq !== 'strict' && globalPostQuantumKex === 'strict' && (
+                                  <span
+                                    title={tr(
+                                      'Globalvorgabe aktiv: Post-Quantum SSH-KEX wird vom Admin global erzwungen (ML-KEM-768 / sntrup761)',
+                                      'Global policy active: Post-Quantum SSH KEX is globally enforced by admin (ML-KEM-768 / sntrup761)'
+                                    )}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium rounded border text-slate-700 dark:text-slate-300 bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700"
+                                  >
+                                    <Atom className="w-3 h-3 shrink-0 text-blue-700 dark:text-blue-400" />
+                                    <span>{tr('PQ Strict (Global)', 'PQ Strict (Global)')}</span>
                                   </span>
                                 )}
                                 {lastKex &&

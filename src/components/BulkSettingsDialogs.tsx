@@ -414,7 +414,13 @@ export function BulkServersDialog({
               {(
                 [
                   { id: 'unchanged' as PqBulkMode, label: tr('Unverändert', 'Unchanged') },
-                  { id: 'default' as PqBulkMode, label: tr('Global', 'Global') },
+                  {
+                    id: 'default' as PqBulkMode,
+                    label: tr(
+                      `Globalvorgabe (${globalPostQuantumKex === 'strict' ? 'Erzwungen' : 'Bevorzugt'})`,
+                      `Global Default (${globalPostQuantumKex === 'strict' ? 'Strict' : 'Preferred'})`
+                    ),
+                  },
                   { id: 'preferred' as PqBulkMode, label: tr('Bevorzugt', 'Preferred') },
                   { id: 'strict' as PqBulkMode, label: tr('Erzwungen', 'Strict') },
                 ] as const

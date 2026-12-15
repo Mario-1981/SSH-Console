@@ -2080,12 +2080,18 @@ async function startServer() {
         });
         return;
       }
+      const normalizedCreatePq =
+        postQuantumKex === undefined || postQuantumKex === null || postQuantumKex === ''
+          ? 'default'
+          : typeof postQuantumKex === 'string'
+            ? postQuantumKex.trim().toLowerCase()
+            : '__invalid__';
       if (
-        postQuantumKex !== undefined &&
-        postQuantumKex !== 'default' &&
-        postQuantumKex !== 'off' &&
-        postQuantumKex !== 'preferred' &&
-        postQuantumKex !== 'strict'
+        normalizedCreatePq !== 'default' &&
+        normalizedCreatePq !== 'global' &&
+        normalizedCreatePq !== 'off' &&
+        normalizedCreatePq !== 'preferred' &&
+        normalizedCreatePq !== 'strict'
       ) {
         res.status(400).json({
           error: 'Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).',
@@ -2108,7 +2114,7 @@ async function startServer() {
         pingEnabled:
           cleanJumpHosts.length > 0 ? false : pingEnabled !== undefined ? Boolean(pingEnabled) : true,
         ignoreHostKey: Boolean(ignoreHostKey),
-        postQuantumKex: normalizeServerPostQuantumKex(postQuantumKex),
+        postQuantumKex: normalizeServerPostQuantumKex(normalizedCreatePq),
         sharedWithAll: canShare ? Boolean(sharedWithAll) : false,
         sharedWithUserIds: canShare && Array.isArray(sharedWithUserIds) ? sharedWithUserIds : [],
       });
@@ -2262,12 +2268,21 @@ async function startServer() {
       });
       return;
     }
+    const bulkPqRaw =
+      postQuantumKex === undefined
+        ? undefined
+        : postQuantumKex === null || postQuantumKex === ''
+          ? 'default'
+          : typeof postQuantumKex === 'string'
+            ? postQuantumKex.trim().toLowerCase()
+            : '__invalid__';
     const validPq =
-      postQuantumKex === 'default' ||
-      postQuantumKex === 'off' ||
-      postQuantumKex === 'preferred' ||
-      postQuantumKex === 'strict'
-        ? normalizeServerPostQuantumKex(postQuantumKex)
+      bulkPqRaw === 'default' ||
+      bulkPqRaw === 'global' ||
+      bulkPqRaw === 'off' ||
+      bulkPqRaw === 'preferred' ||
+      bulkPqRaw === 'strict'
+        ? normalizeServerPostQuantumKex(bulkPqRaw)
         : undefined;
     if (postQuantumKex !== undefined && !validPq) {
       res.status(400).json({
@@ -2396,12 +2411,21 @@ async function startServer() {
           return;
         }
       }
+      const updatePqRaw =
+        postQuantumKex === undefined
+          ? undefined
+          : postQuantumKex === null || postQuantumKex === ''
+            ? 'default'
+            : typeof postQuantumKex === 'string'
+              ? postQuantumKex.trim().toLowerCase()
+              : '__invalid__';
       if (
-        postQuantumKex !== undefined &&
-        postQuantumKex !== 'default' &&
-        postQuantumKex !== 'off' &&
-        postQuantumKex !== 'preferred' &&
-        postQuantumKex !== 'strict'
+        updatePqRaw !== undefined &&
+        updatePqRaw !== 'default' &&
+        updatePqRaw !== 'global' &&
+        updatePqRaw !== 'off' &&
+        updatePqRaw !== 'preferred' &&
+        updatePqRaw !== 'strict'
       ) {
         res.status(400).json({
           error: 'Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).',
@@ -2422,8 +2446,8 @@ async function startServer() {
           pingEnabled: typeof pingEnabled === 'boolean' ? pingEnabled : undefined,
           ignoreHostKey: typeof ignoreHostKey === 'boolean' ? ignoreHostKey : undefined,
           postQuantumKex:
-            postQuantumKex !== undefined
-              ? normalizeServerPostQuantumKex(postQuantumKex)
+            updatePqRaw !== undefined
+              ? normalizeServerPostQuantumKex(updatePqRaw)
               : undefined,
         });
         if (hasJumpHosts(updated)) {

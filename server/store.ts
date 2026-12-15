@@ -509,7 +509,10 @@ export function normalizePostQuantumKexPolicy(raw: unknown): PostQuantumKexPolic
 }
 
 export function normalizeServerPostQuantumKex(raw: unknown): ServerPostQuantumKex {
-  if (raw === 'strict' || raw === 'preferred' || raw === 'default') return raw;
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'strict' || clean === 'preferred' || clean === 'default') return clean;
+  }
   return 'default';
 }
 

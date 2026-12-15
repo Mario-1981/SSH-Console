@@ -2475,14 +2475,14 @@ async fn api_create_server(
     let ignore_host_key = policy.allow_insecure_host_key && req.ignore_host_key.unwrap_or(false);
     let post_quantum_kex = match req.post_quantum_kex.as_deref() {
         Some(raw) => {
-            let trimmed = raw.trim();
-            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if !matches!(trimmed.as_str(), "" | "default" | "global" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            ssh::normalize_server_pq_policy(trimmed)
+            ssh::normalize_server_pq_policy(&trimmed)
         }
         None => "default",
     };
@@ -2775,14 +2775,14 @@ async fn api_update_server(
     let ignore_host_key = req.ignore_host_key.unwrap_or(existing.ignore_host_key);
     let post_quantum_kex = match req.post_quantum_kex.as_deref() {
         Some(raw) => {
-            let trimmed = raw.trim();
-            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if !matches!(trimmed.as_str(), "" | "default" | "global" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            ssh::normalize_server_pq_policy(trimmed).to_string()
+            ssh::normalize_server_pq_policy(&trimmed).to_string()
         }
         None => existing.post_quantum_kex,
     };
@@ -2937,14 +2937,14 @@ async fn api_bulk_update_servers(
     }
     let pq_opt = match req.post_quantum_kex.as_deref() {
         Some(raw) => {
-            let trimmed = raw.trim();
-            if !matches!(trimmed, "default" | "off" | "preferred" | "strict") {
+            let trimmed = raw.trim().to_ascii_lowercase();
+            if !matches!(trimmed.as_str(), "" | "default" | "global" | "off" | "preferred" | "strict") {
                 return Err(err_resp(
                     StatusCode::BAD_REQUEST,
                     "Ungültige Post-Quantum-Option (erlaubt: default, preferred, strict).",
                 ));
             }
-            Some(ssh::normalize_server_pq_policy(trimmed))
+            Some(ssh::normalize_server_pq_policy(&trimmed))
         }
         None => None,
     };

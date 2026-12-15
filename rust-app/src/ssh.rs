@@ -108,7 +108,8 @@ pub fn normalize_global_pq_policy(raw: &str) -> &'static str {
 }
 
 pub fn normalize_server_pq_policy(raw: &str) -> &'static str {
-    match raw.trim() {
+    let clean = raw.trim().to_ascii_lowercase();
+    match clean.as_str() {
         "strict" => "strict",
         "preferred" => "preferred",
         _ => "default",
