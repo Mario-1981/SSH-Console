@@ -643,11 +643,13 @@ export interface AppSettings {
   ssoAuthUrl: string;
   ssoTokenUrl: string;
   ssoUserinfoUrl: string;
+  ssoJwksUrl: string;
   ssoClientId: string;
   ssoClientSecretEncrypted: EncryptedBlob | null;
   ssoScopes: string;
   ssoAutoCreateUsers: boolean;
   ssoTestedAt: string | null;
+  ssoLastVerifiedAlg: string | null;
   localLoginDisabled: boolean;
   // Local 2FA (Authenticator App + Security Key) & Passkeys
   twoFactorEnabled: boolean;
@@ -761,11 +763,13 @@ function emptyDb(): DatabaseSchema {
       ssoAuthUrl: '',
       ssoTokenUrl: '',
       ssoUserinfoUrl: '',
+      ssoJwksUrl: '',
       ssoClientId: '',
       ssoClientSecretEncrypted: null,
       ssoScopes: 'openid profile email',
       ssoAutoCreateUsers: true,
       ssoTestedAt: null,
+      ssoLastVerifiedAlg: null,
       localLoginDisabled: false,
       twoFactorEnabled: false,
       twoFactorEnforced: false,
@@ -1090,6 +1094,8 @@ class Store {
         ssoTokenUrl: typeof parsed.settings?.ssoTokenUrl === 'string' ? parsed.settings.ssoTokenUrl : '',
         ssoUserinfoUrl:
           typeof parsed.settings?.ssoUserinfoUrl === 'string' ? parsed.settings.ssoUserinfoUrl : '',
+        ssoJwksUrl:
+          typeof parsed.settings?.ssoJwksUrl === 'string' ? parsed.settings.ssoJwksUrl : '',
         ssoClientId: typeof parsed.settings?.ssoClientId === 'string' ? parsed.settings.ssoClientId : '',
         ssoClientSecretEncrypted: parsed.settings?.ssoClientSecretEncrypted ?? null,
         ssoScopes:
@@ -1101,6 +1107,10 @@ class Store {
             ? parsed.settings.ssoAutoCreateUsers
             : true,
         ssoTestedAt,
+        ssoLastVerifiedAlg:
+          typeof parsed.settings?.ssoLastVerifiedAlg === 'string' && parsed.settings.ssoLastVerifiedAlg.trim()
+            ? parsed.settings.ssoLastVerifiedAlg.trim()
+            : null,
         localLoginDisabled: Boolean(parsed.settings?.localLoginDisabled && ssoEnabled && ssoTestedAt),
         twoFactorEnabled,
         twoFactorEnforced: Boolean(parsed.settings?.twoFactorEnforced && twoFactorEnabled),
@@ -1325,6 +1335,7 @@ class Store {
     ssoAuthUrl?: string;
     ssoTokenUrl?: string;
     ssoUserinfoUrl?: string;
+    ssoJwksUrl?: string;
     ssoClientId?: string;
     ssoClientSecret?: string;
     clearSsoClientSecret?: boolean;
@@ -1365,6 +1376,11 @@ class Store {
       if (next !== s.ssoUserinfoUrl) ssoConfigChanged = true;
       s.ssoUserinfoUrl = next;
     }
+    if (patch.ssoJwksUrl !== undefined) {
+      const next = patch.ssoJwksUrl.trim();
+      if (next !== s.ssoJwksUrl) ssoConfigChanged = true;
+      s.ssoJwksUrl = next;
+    }
     if (patch.ssoClientId !== undefined) {
       const next = patch.ssoClientId.trim();
       if (next !== s.ssoClientId) ssoConfigChanged = true;
@@ -1391,6 +1407,7 @@ class Store {
 
     if (ssoConfigChanged) {
       s.ssoTestedAt = null;
+      s.ssoLastVerifiedAlg = null;
       s.localLoginDisabled = false;
     }
 
@@ -1467,10 +1484,19 @@ class Store {
     return s;
   }
 
-  markSsoTested(): AppSettings {
+  markSsoTested(verifiedAlg?: string | null): AppSettings {
     this.db.settings.ssoTestedAt = new Date().toISOString();
+    if (verifiedAlg !== undefined) {
+      this.db.settings.ssoLastVerifiedAlg = verifiedAlg || null;
+    }
     this.save();
     return this.db.settings;
+  }
+
+  recordSsoVerifiedAlg(verifiedAlg?: string | null): void {
+    if (!verifiedAlg || this.db.settings.ssoLastVerifiedAlg === verifiedAlg) return;
+    this.db.settings.ssoLastVerifiedAlg = verifiedAlg;
+    this.save();
   }
 
   findUserByUsername(username: string): StoredUser | undefined {

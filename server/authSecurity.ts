@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import type { Request } from 'express';
+import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import {
   generateAuthenticationOptions,
   generateRegistrationOptions,
@@ -13,10 +14,34 @@ import type { StoredWebAuthnCredential, WebAuthnCredentialKind } from './store.t
 
 // ── Ephemeral challenge stores (short TTL, single-use) ───────────────────────
 
+export const POST_QUANTUM_OIDC_SIGNING_ALGS = ['ML-DSA-65', 'ML-DSA-87'] as const;
+
+export const SUPPORTED_OIDC_SIGNING_ALGS = [
+  'ML-DSA-65',
+  'ML-DSA-87',
+  'RS256',
+  'RS384',
+  'RS512',
+  'PS256',
+  'PS384',
+  'PS512',
+  'ES256',
+  'ES384',
+  'ES512',
+  'EdDSA',
+] as const;
+
+export type SupportedOidcSigningAlg = (typeof SUPPORTED_OIDC_SIGNING_ALGS)[number];
+
+export function isPostQuantumOidcAlg(alg: string | null | undefined): boolean {
+  return alg === 'ML-DSA-65' || alg === 'ML-DSA-87';
+}
+
 export interface SsoStateEntry {
   mode: 'login' | 'test';
   adminUserId?: string;
   codeVerifier: string;
+  nonce?: string;
   redirectUri: string;
   expiresAt: number;
 }
@@ -183,7 +208,36 @@ export function getWebAuthnContext(req: Request): { origin: string; rpId: string
   }
 }
 
-// ── OIDC Discovery & Token/UserInfo Exchange ─────────────────────────────────
+// ── OIDC Discovery, JWKS & Post-Quantum ML-DSA-65 / ML-DSA-87 Verification ──
+
+export interface OidcJwk {
+  kty?: string;
+  alg?: string;
+  use?: string;
+  kid?: string;
+  key_ops?: string[];
+  // RFC 9964 / draft-ietf-cose-dilithium AKP public key (ML-DSA-65 / ML-DSA-87)
+  pub?: string;
+  // Classical RSA / EC / OKP parameters
+  n?: string;
+  e?: string;
+  crv?: string;
+  x?: string;
+  y?: string;
+  x5c?: string[];
+  [key: string]: unknown;
+}
+
+const JWKS_CACHE_TTL_MS = 5 * 60_000;
+const DISCOVERY_CACHE_TTL_MS = 10 * 60_000;
+const MAX_JWKS_BYTES = 512 * 1024;
+const ML_DSA_65_PK_LEN = 1952;
+const ML_DSA_65_SIG_LEN = 3309;
+const ML_DSA_87_PK_LEN = 2592;
+const ML_DSA_87_SIG_LEN = 4627;
+
+const jwksCache = new Map<string, { keys: OidcJwk[]; expiresAt: number }>();
+const discoveryJwksCache = new Map<string, { jwksUri: string; expiresAt: number }>();
 
 export function validateExternalEndpointUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -209,6 +263,8 @@ export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
   authorizationEndpoint: string;
   tokenEndpoint: string;
   userinfoEndpoint: string;
+  jwksUri: string;
+  idTokenSigningAlgs: string[];
 }> {
   const cleanIssuer = validateExternalEndpointUrl(issuerUrl).replace(/\/+$/, '');
   const discoveryUrl = cleanIssuer.endsWith('/.well-known/openid-configuration')
@@ -230,31 +286,370 @@ export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
       authorization_endpoint?: string;
       token_endpoint?: string;
       userinfo_endpoint?: string;
+      jwks_uri?: string;
+      id_token_signing_alg_values_supported?: unknown;
     };
     if (!data.authorization_endpoint || !data.token_endpoint) {
       throw new Error('OIDC Discovery-Antwort enthält keine gültigen Authorization/Token-Endpunkte.');
     }
+    const jwksUri = data.jwks_uri ? validateExternalEndpointUrl(data.jwks_uri) : '';
+    const idTokenSigningAlgs = Array.isArray(data.id_token_signing_alg_values_supported)
+      ? data.id_token_signing_alg_values_supported
+          .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          .map((v) => v.trim())
+      : [];
+    const resolvedIssuer = data.issuer || cleanIssuer;
+    if (jwksUri) {
+      discoveryJwksCache.set(resolvedIssuer.replace(/\/+$/, ''), {
+        jwksUri,
+        expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+      });
+    }
     return {
-      issuer: data.issuer || cleanIssuer,
+      issuer: resolvedIssuer,
       authorizationEndpoint: validateExternalEndpointUrl(data.authorization_endpoint),
       tokenEndpoint: validateExternalEndpointUrl(data.token_endpoint),
       userinfoEndpoint: data.userinfo_endpoint
         ? validateExternalEndpointUrl(data.userinfo_endpoint)
         : '',
+      jwksUri,
+      idTokenSigningAlgs,
     };
   } finally {
     clearTimeout(timer);
   }
 }
 
-function decodeJwtPayload(jwt: string): Record<string, unknown> {
-  const parts = jwt.split('.');
-  if (parts.length < 2) return {};
+async function resolveJwksUri(jwksUrl: string | undefined, issuerUrl: string | undefined): Promise<string> {
+  const direct = (jwksUrl || '').trim();
+  if (direct) return validateExternalEndpointUrl(direct);
+  const issuer = (issuerUrl || '').trim().replace(/\/+$/, '');
+  if (!issuer) return '';
+  const cached = discoveryJwksCache.get(issuer);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.jwksUri;
+  }
+  const discovered = await discoverOidcConfiguration(issuer);
+  if (discovered.jwksUri) {
+    discoveryJwksCache.set(issuer, {
+      jwksUri: discovered.jwksUri,
+      expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+    });
+  }
+  return discovered.jwksUri;
+}
+
+async function fetchJwksKeys(jwksUri: string, forceRefresh = false): Promise<OidcJwk[]> {
+  const safeUri = validateExternalEndpointUrl(jwksUri);
+  const now = Date.now();
+  if (!forceRefresh) {
+    const cached = jwksCache.get(safeUri);
+    if (cached && cached.expiresAt > now) {
+      return cached.keys;
+    }
+  }
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 10_000);
   try {
-    const json = Buffer.from(parts[1], 'base64url').toString('utf8');
-    return JSON.parse(json) as Record<string, unknown>;
+    const res = await fetch(safeUri, {
+      headers: { Accept: 'application/json' },
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      throw new Error(`JWKS-Abruf fehlgeschlagen (HTTP ${res.status}).`);
+    }
+    const text = await res.text();
+    if (Buffer.byteLength(text, 'utf8') > MAX_JWKS_BYTES) {
+      throw new Error('JWKS-Antwort überschreitet die maximal zulässige Größe.');
+    }
+    const parsed = JSON.parse(text) as { keys?: unknown };
+    if (!parsed || !Array.isArray(parsed.keys)) {
+      throw new Error('JWKS-Antwort enthält kein gültiges keys-Array.');
+    }
+    const keys = parsed.keys.filter(
+      (k): k is OidcJwk => Boolean(k && typeof k === 'object' && !Array.isArray(k))
+    );
+    jwksCache.set(safeUri, { keys, expiresAt: now + JWKS_CACHE_TTL_MS });
+    return keys;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function timingSafeStringEqual(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+export function extractMlDsaPublicKeyFromJwk(
+  jwk: OidcJwk,
+  alg: 'ML-DSA-65' | 'ML-DSA-87'
+): Uint8Array | null {
+  const expectedLen = alg === 'ML-DSA-65' ? ML_DSA_65_PK_LEN : ML_DSA_87_PK_LEN;
+  if (jwk.alg && jwk.alg !== alg) return null;
+
+  // Standard RFC 9964 / draft-ietf-cose-dilithium / Pocket ID format: kty="AKP", pub="<base64url>"
+  if (jwk.kty === 'AKP') {
+    const rawB64 = typeof jwk.pub === 'string' && jwk.pub.trim()
+      ? jwk.pub.trim()
+      : typeof jwk.x === 'string' && jwk.x.trim()
+        ? jwk.x.trim()
+        : '';
+    if (rawB64) {
+      const bytes = Buffer.from(rawB64, 'base64url');
+      if (bytes.length === expectedLen) {
+        return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+      }
+    }
+  } else if (jwk.kty === 'OKP' && jwk.alg === alg && typeof jwk.x === 'string' && jwk.x.trim()) {
+    // Interop fallback if an IdP encodes raw ML-DSA public key under OKP + exact alg
+    const bytes = Buffer.from(jwk.x.trim(), 'base64url');
+    if (bytes.length === expectedLen) {
+      return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    }
+  }
+
+  return null;
+}
+
+export function verifyJwsSignatureWithJwk(
+  alg: SupportedOidcSigningAlg,
+  signingInput: Uint8Array,
+  signature: Uint8Array,
+  jwk: OidcJwk
+): boolean {
+  if (jwk.use && jwk.use !== 'sig') return false;
+  if (Array.isArray(jwk.key_ops) && !jwk.key_ops.includes('verify')) return false;
+  if (jwk.alg && jwk.alg !== alg) return false;
+
+  if (alg === 'ML-DSA-65') {
+    if (signature.length !== ML_DSA_65_SIG_LEN) return false;
+    const pubKey = extractMlDsaPublicKeyFromJwk(jwk, 'ML-DSA-65');
+    if (!pubKey) return false;
+    try {
+      // FIPS 204 pure ML-DSA (empty context) per RFC 9964 / JOSE ML-DSA
+      return ml_dsa65.verify(signature, signingInput, pubKey);
+    } catch {
+      return false;
+    }
+  }
+
+  if (alg === 'ML-DSA-87') {
+    if (signature.length !== ML_DSA_87_SIG_LEN) return false;
+    const pubKey = extractMlDsaPublicKeyFromJwk(jwk, 'ML-DSA-87');
+    if (!pubKey) return false;
+    try {
+      // FIPS 204 pure ML-DSA (empty context) per RFC 9964 / JOSE ML-DSA
+      return ml_dsa87.verify(signature, signingInput, pubKey);
+    } catch {
+      return false;
+    }
+  }
+
+  // Classical JWS verification via Node.js crypto
+  try {
+    if (alg === 'RS256' || alg === 'RS384' || alg === 'RS512') {
+      if (jwk.kty !== 'RSA') return false;
+      const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+      const digest = alg === 'RS256' ? 'sha256' : alg === 'RS384' ? 'sha384' : 'sha512';
+      return crypto.verify(digest, signingInput, keyObj, signature);
+    }
+    if (alg === 'PS256' || alg === 'PS384' || alg === 'PS512') {
+      if (jwk.kty !== 'RSA') return false;
+      const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+      const digest = alg === 'PS256' ? 'sha256' : alg === 'PS384' ? 'sha384' : 'sha512';
+      return crypto.verify(
+        digest,
+        signingInput,
+        {
+          key: keyObj,
+          padding: crypto.constants.RSA_PKCS1_PSS_PADDING,
+          saltLength: crypto.constants.RSA_PSS_SALTLEN_DIGEST,
+        },
+        signature
+      );
+    }
+    if (alg === 'ES256' || alg === 'ES384' || alg === 'ES512') {
+      const expectedCrv = alg === 'ES256' ? 'P-256' : alg === 'ES384' ? 'P-384' : 'P-521';
+      if (jwk.kty !== 'EC' || jwk.crv !== expectedCrv) return false;
+      const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+      const digest = alg === 'ES256' ? 'sha256' : alg === 'ES384' ? 'sha384' : 'sha512';
+      return crypto.verify(
+        digest,
+        signingInput,
+        { key: keyObj, dsaEncoding: 'ieee-p1363' },
+        signature
+      );
+    }
+    if (alg === 'EdDSA') {
+      if (jwk.kty !== 'OKP' || (jwk.crv !== 'Ed25519' && jwk.crv !== 'Ed448')) return false;
+      const keyObj = crypto.createPublicKey({ key: jwk as crypto.JsonWebKey, format: 'jwk' });
+      return crypto.verify(null, signingInput, keyObj, signature);
+    }
   } catch {
-    return {};
+    return false;
+  }
+
+  return false;
+}
+
+export function verifyOidcIdTokenWithKeys(params: {
+  idToken: string;
+  keys: OidcJwk[];
+  issuerUrl?: string;
+  clientId: string;
+  expectedNonce?: string;
+  nowSec?: number;
+}): { claims: Record<string, unknown>; alg: SupportedOidcSigningAlg; kid?: string } {
+  const parts = params.idToken.split('.');
+  if (parts.length !== 3 || !parts[0] || !parts[1] || !parts[2]) {
+    throw new Error('Ungültiges ID-Token-Format (erwartet kompaktes JWS mit 3 Segmenten).');
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+
+  let header: { alg?: unknown; kid?: unknown; typ?: unknown };
+  let claims: Record<string, unknown>;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8')) as typeof header;
+    const rawClaims = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8')) as unknown;
+    if (!rawClaims || typeof rawClaims !== 'object' || Array.isArray(rawClaims)) {
+      throw new Error('claims');
+    }
+    claims = rawClaims as Record<string, unknown>;
+  } catch {
+    throw new Error('ID-Token-Header oder Payload konnte nicht dekodiert werden.');
+  }
+
+  const algRaw = typeof header.alg === 'string' ? header.alg.trim() : '';
+  if (!algRaw || algRaw.toLowerCase() === 'none') {
+    throw new Error('Unsignierte ID-Tokens (alg=none) werden aus Sicherheitsgründen abgelehnt.');
+  }
+  if (!(SUPPORTED_OIDC_SIGNING_ALGS as readonly string[]).includes(algRaw)) {
+    throw new Error(
+      `Nicht unterstützter ID-Token-Signaturalgorithmus „${algRaw}“. Unterstützt werden ML-DSA-65, ML-DSA-87, RS256/384/512, PS256/384/512, ES256/384/512 und EdDSA.`
+    );
+  }
+  const alg = algRaw as SupportedOidcSigningAlg;
+  const kid = typeof header.kid === 'string' && header.kid.trim() ? header.kid.trim() : undefined;
+
+  const sigBuf = Buffer.from(sigB64, 'base64url');
+  const signature = new Uint8Array(sigBuf.buffer, sigBuf.byteOffset, sigBuf.byteLength);
+  const signingInputBuf = Buffer.from(`${headerB64}.${payloadB64}`, 'ascii');
+  const signingInput = new Uint8Array(
+    signingInputBuf.buffer,
+    signingInputBuf.byteOffset,
+    signingInputBuf.byteLength
+  );
+
+  const candidates = kid
+    ? params.keys.filter((k) => k.kid === kid)
+    : params.keys;
+
+  if (candidates.length === 0) {
+    throw new Error(
+      kid
+        ? `Kein passender öffentlicher Schlüssel (kid=„${kid}“) im JWKS des SSO-Anbieters gefunden.`
+        : 'JWKS des SSO-Anbieters enthält keine passenden Signaturschlüssel.'
+    );
+  }
+
+  const verified = candidates.some((jwk) =>
+    verifyJwsSignatureWithJwk(alg, signingInput, signature, jwk)
+  );
+  if (!verified) {
+    throw new Error(
+      `Kryptografische Verifikation der ID-Token-Signatur (${alg}) ist fehlgeschlagen.`
+    );
+  }
+
+  // Standard OIDC claims validation
+  const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
+  const skewSec = 60;
+
+  if (typeof claims.exp !== 'number' || !Number.isFinite(claims.exp)) {
+    throw new Error('ID-Token enthält keinen gültigen Ablaufzeitpunkt (exp).');
+  }
+  if (nowSec > claims.exp + skewSec) {
+    throw new Error('ID-Token ist abgelaufen (exp).');
+  }
+  if (typeof claims.nbf === 'number' && Number.isFinite(claims.nbf) && nowSec + skewSec < claims.nbf) {
+    throw new Error('ID-Token ist noch nicht gültig (nbf).');
+  }
+
+  // Audience validation
+  const aud = claims.aud;
+  const audValid =
+    typeof aud === 'string'
+      ? aud === params.clientId
+      : Array.isArray(aud) &&
+        aud.includes(params.clientId) &&
+        (aud.length === 1 ||
+          claims.azp === undefined ||
+          claims.azp === params.clientId);
+  if (!audValid) {
+    throw new Error('ID-Token Audience (aud) stimmt nicht mit der konfigurierten Client-ID überein.');
+  }
+
+  // Issuer validation when issuerUrl is configured
+  const expectedIssuer = (params.issuerUrl || '').trim().replace(/\/+$/, '');
+  if (expectedIssuer) {
+    const tokenIssuer = typeof claims.iss === 'string' ? claims.iss.trim().replace(/\/+$/, '') : '';
+    if (!tokenIssuer || tokenIssuer !== expectedIssuer) {
+      throw new Error(
+        `ID-Token Issuer (iss) stimmt nicht überein (erwartet: ${expectedIssuer}).`
+      );
+    }
+  }
+
+  // Nonce validation
+  if (params.expectedNonce) {
+    const tokenNonce = typeof claims.nonce === 'string' ? claims.nonce : '';
+    if (!tokenNonce || !timingSafeStringEqual(tokenNonce, params.expectedNonce)) {
+      throw new Error('ID-Token Nonce stimmt nicht mit der SSO-Anfrage überein.');
+    }
+  }
+
+  return { claims, alg, kid };
+}
+
+export async function verifyOidcIdToken(params: {
+  idToken: string;
+  jwksUrl?: string;
+  issuerUrl?: string;
+  clientId: string;
+  expectedNonce?: string;
+}): Promise<{ claims: Record<string, unknown>; alg: SupportedOidcSigningAlg; kid?: string }> {
+  const jwksUri = await resolveJwksUri(params.jwksUrl, params.issuerUrl);
+  if (!jwksUri) {
+    throw new Error(
+      'Keine JWKS-URL verfügbar. Bitte OIDC Issuer-URL oder JWKS-URL konfigurieren, damit ID-Token-Signaturen (inkl. ML-DSA-65 / ML-DSA-87) verifiziert werden können.'
+    );
+  }
+  const keys = await fetchJwksKeys(jwksUri, false);
+  try {
+    return verifyOidcIdTokenWithKeys({
+      idToken: params.idToken,
+      keys,
+      issuerUrl: params.issuerUrl,
+      clientId: params.clientId,
+      expectedNonce: params.expectedNonce,
+    });
+  } catch (firstErr) {
+    // Handle IdP key rotation (e.g. `pocket-id key-rotate --alg ML-DSA-65`) with a single forced JWKS refresh
+    const msg = firstErr instanceof Error ? firstErr.message : '';
+    if (msg.includes('JWKS') || msg.includes('Signatur')) {
+      const freshKeys = await fetchJwksKeys(jwksUri, true);
+      return verifyOidcIdTokenWithKeys({
+        idToken: params.idToken,
+        keys: freshKeys,
+        issuerUrl: params.issuerUrl,
+        clientId: params.clientId,
+        expectedNonce: params.expectedNonce,
+      });
+    }
+    throw firstErr;
   }
 }
 
@@ -263,9 +658,13 @@ export interface SsoUserProfile {
   username: string;
   displayName: string;
   email: string;
+  idTokenAlg?: SupportedOidcSigningAlg;
+  idTokenPostQuantum?: boolean;
 }
 
 export async function exchangeSsoCodeForProfile(params: {
+  issuerUrl?: string;
+  jwksUrl?: string;
   tokenUrl: string;
   userinfoUrl: string;
   clientId: string;
@@ -273,6 +672,7 @@ export async function exchangeSsoCodeForProfile(params: {
   code: string;
   codeVerifier: string;
   redirectUri: string;
+  expectedNonce?: string;
 }): Promise<SsoUserProfile> {
   const tokenEndpoint = validateExternalEndpointUrl(params.tokenUrl);
   const body = new URLSearchParams({
@@ -317,8 +717,31 @@ export async function exchangeSsoCodeForProfile(params: {
   }
 
   let claims: Record<string, unknown> = {};
+  let verifiedAlg: SupportedOidcSigningAlg | undefined;
+  let verifiedSub: string | undefined;
+
   if (tokenJson.id_token) {
-    claims = { ...claims, ...decodeJwtPayload(tokenJson.id_token) };
+    const hasVerificationSource = Boolean(
+      (params.jwksUrl && params.jwksUrl.trim()) || (params.issuerUrl && params.issuerUrl.trim())
+    );
+    if (hasVerificationSource) {
+      const verified = await verifyOidcIdToken({
+        idToken: tokenJson.id_token,
+        jwksUrl: params.jwksUrl,
+        issuerUrl: params.issuerUrl,
+        clientId: params.clientId,
+        expectedNonce: params.expectedNonce,
+      });
+      claims = { ...claims, ...verified.claims };
+      verifiedAlg = verified.alg;
+      if (typeof verified.claims.sub === 'string' && verified.claims.sub.trim()) {
+        verifiedSub = verified.claims.sub.trim();
+      }
+    } else if (!params.userinfoUrl || !params.userinfoUrl.trim()) {
+      throw new Error(
+        'ID-Token kann ohne konfigurierte OIDC Issuer-URL oder JWKS-URL nicht kryptografisch geprüft werden.'
+      );
+    }
   }
 
   if (params.userinfoUrl && tokenJson.access_token) {
@@ -335,6 +758,10 @@ export async function exchangeSsoCodeForProfile(params: {
       });
       if (uiRes.ok) {
         const uiJson = (await uiRes.json().catch(() => ({}))) as Record<string, unknown>;
+        // OIDC Core §5.3.4: if id_token was verified, userinfo sub MUST match id_token sub
+        if (verifiedSub && typeof uiJson.sub === 'string' && uiJson.sub.trim() && uiJson.sub.trim() !== verifiedSub) {
+          throw new Error('UserInfo-Subjekt (sub) stimmt nicht mit dem verifizierten ID-Token überein.');
+        }
         claims = { ...claims, ...uiJson };
       }
     } finally {
@@ -342,7 +769,7 @@ export async function exchangeSsoCodeForProfile(params: {
     }
   }
 
-  const sub = String(claims.sub || claims.id || '').trim();
+  const sub = String(verifiedSub || claims.sub || claims.id || '').trim();
   if (!sub) {
     throw new Error('SSO-Anbieter hat keine eindeutige Benutzer-ID (sub) zurückgegeben.');
   }
@@ -373,6 +800,8 @@ export async function exchangeSsoCodeForProfile(params: {
     username: sanitizedUsername,
     displayName: displayName.slice(0, 64),
     email,
+    idTokenAlg: verifiedAlg,
+    idTokenPostQuantum: isPostQuantumOidcAlg(verifiedAlg),
   };
 }
 

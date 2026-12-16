@@ -82,6 +82,7 @@ import {
   peekTwoFactorTicket,
   storePendingTotpSetup,
   storeWebAuthnChallenge,
+  SUPPORTED_OIDC_SIGNING_ALGS,
   validateExternalEndpointUrl,
   verifyWebAuthnAuthentication,
   verifyWebAuthnRegistration,
@@ -269,12 +270,15 @@ function serializeAdminAuthSettings(req: Request) {
     ssoAuthUrl: s.ssoAuthUrl,
     ssoTokenUrl: s.ssoTokenUrl,
     ssoUserinfoUrl: s.ssoUserinfoUrl,
+    ssoJwksUrl: s.ssoJwksUrl || '',
     ssoClientId: s.ssoClientId,
     ssoHasClientSecret: Boolean(s.ssoClientSecretEncrypted),
     ssoScopes: s.ssoScopes || 'openid profile email',
     ssoAutoCreateUsers: s.ssoAutoCreateUsers,
     ssoConfigured: store.isSsoConfigured(),
     ssoTestedAt: s.ssoTestedAt,
+    ssoLastVerifiedAlg: s.ssoLastVerifiedAlg || null,
+    supportedSsoSigningAlgs: [...SUPPORTED_OIDC_SIGNING_ALGS],
     localLoginDisabled: s.localLoginDisabled,
     twoFactorEnabled: s.twoFactorEnabled,
     twoFactorEnforced: s.twoFactorEnforced,
@@ -977,10 +981,14 @@ async function startServer() {
 
     const redirectUri = getSsoCallbackUrl(req);
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
+    const scopes = settings.ssoScopes || 'openid profile email';
+    const hasOpenidScope = scopes.split(/\s+/).includes('openid');
+    const nonce = hasOpenidScope ? crypto.randomBytes(24).toString('base64url') : undefined;
     const { state, codeChallenge } = createSsoState({
       mode,
       adminUserId,
       codeVerifier,
+      nonce,
       redirectUri,
     });
 
@@ -988,10 +996,13 @@ async function startServer() {
     url.searchParams.set('response_type', 'code');
     url.searchParams.set('client_id', settings.ssoClientId);
     url.searchParams.set('redirect_uri', redirectUri);
-    url.searchParams.set('scope', settings.ssoScopes || 'openid profile email');
+    url.searchParams.set('scope', scopes);
     url.searchParams.set('state', state);
     url.searchParams.set('code_challenge', codeChallenge);
     url.searchParams.set('code_challenge_method', 'S256');
+    if (nonce) {
+      url.searchParams.set('nonce', nonce);
+    }
 
     res.json({
       url: url.toString(),
@@ -1052,6 +1063,8 @@ async function startServer() {
     const settings = store.getSettings();
     try {
       const profile = await exchangeSsoCodeForProfile({
+        issuerUrl: settings.ssoIssuerUrl,
+        jwksUrl: settings.ssoJwksUrl,
         tokenUrl: settings.ssoTokenUrl,
         userinfoUrl: settings.ssoUserinfoUrl,
         clientId: settings.ssoClientId,
@@ -1059,10 +1072,14 @@ async function startServer() {
         code,
         codeVerifier: stateEntry.codeVerifier,
         redirectUri: stateEntry.redirectUri,
+        expectedNonce: stateEntry.nonce,
       });
 
       if (stateEntry.mode === 'test') {
-        const updated = store.markSsoTested();
+        const updated = store.markSsoTested(profile.idTokenAlg ?? null);
+        const algSuffix = profile.idTokenAlg
+          ? ` · Signatur verifiziert: ${profile.idTokenAlg}${profile.idTokenPostQuantum ? ' (Post-Quantum)' : ''}`
+          : '';
         res
           .status(200)
           .type('html')
@@ -1071,6 +1088,8 @@ async function startServer() {
               {
                 type: 'SSO_TEST_SUCCESS',
                 testedAt: updated.ssoTestedAt,
+                idTokenAlg: profile.idTokenAlg ?? null,
+                idTokenPostQuantum: Boolean(profile.idTokenPostQuantum),
                 profile: {
                   username: profile.username,
                   displayName: profile.displayName,
@@ -1078,12 +1097,15 @@ async function startServer() {
                 },
               },
               'SSO-Test erfolgreich',
-              `Verbindung bestätigt für ${profile.displayName} (${profile.email || profile.username}). Dieses Fenster schließt sich automatisch.`
+              `Verbindung bestätigt für ${profile.displayName} (${profile.email || profile.username})${algSuffix}. Dieses Fenster schließt sich automatisch.`
             )
           );
         return;
       }
 
+      if (profile.idTokenAlg) {
+        store.recordSsoVerifiedAlg(profile.idTokenAlg);
+      }
       const { user, created } = store.findOrCreateSsoUser(profile);
       const session = store.createSession(user.id);
       setSessionCookie(req, res, session.token);
@@ -1673,6 +1695,7 @@ async function startServer() {
         ssoAuthUrl: validateOptUrl(body.ssoAuthUrl),
         ssoTokenUrl: validateOptUrl(body.ssoTokenUrl),
         ssoUserinfoUrl: validateOptUrl(body.ssoUserinfoUrl),
+        ssoJwksUrl: validateOptUrl(body.ssoJwksUrl),
         ssoClientId: typeof body.ssoClientId === 'string' ? body.ssoClientId : undefined,
         ssoClientSecret: typeof body.ssoClientSecret === 'string' ? body.ssoClientSecret : undefined,
         clearSsoClientSecret: Boolean(body.clearSsoClientSecret),

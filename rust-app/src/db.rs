@@ -591,6 +591,12 @@ impl Database {
         } else {
             Some(tested_raw)
         };
+        let last_alg_raw = Self::setting_str_locked(conn, "sso_last_verified_alg", "");
+        let sso_last_verified_alg = if last_alg_raw.trim().is_empty() {
+            None
+        } else {
+            Some(last_alg_raw)
+        };
         let provider = Self::setting_str_locked(conn, "sso_provider_name", "SSO");
         let scopes = Self::setting_str_locked(conn, "sso_scopes", "openid profile email");
 
@@ -605,6 +611,7 @@ impl Database {
             sso_auth_url: Self::setting_str_locked(conn, "sso_auth_url", ""),
             sso_token_url: Self::setting_str_locked(conn, "sso_token_url", ""),
             sso_userinfo_url: Self::setting_str_locked(conn, "sso_userinfo_url", ""),
+            sso_jwks_url: Self::setting_str_locked(conn, "sso_jwks_url", ""),
             sso_client_id: Self::setting_str_locked(conn, "sso_client_id", ""),
             sso_client_secret_enc,
             sso_scopes: if scopes.trim().is_empty() {
@@ -614,6 +621,7 @@ impl Database {
             },
             sso_auto_create_users: Self::setting_bool_locked(conn, "sso_auto_create_users", true),
             sso_tested_at,
+            sso_last_verified_alg,
             local_login_disabled: Self::setting_bool_locked(conn, "local_login_disabled", false),
             two_factor_enabled: Self::setting_bool_locked(conn, "two_factor_enabled", false),
             two_factor_enforced: Self::setting_bool_locked(conn, "two_factor_enforced", false),
@@ -3737,11 +3745,13 @@ impl Database {
                 sso_auth_url: String::new(),
                 sso_token_url: String::new(),
                 sso_userinfo_url: String::new(),
+                sso_jwks_url: String::new(),
                 sso_client_id: String::new(),
                 sso_client_secret_enc: None,
                 sso_scopes: "openid profile email".into(),
                 sso_auto_create_users: true,
                 sso_tested_at: None,
+                sso_last_verified_alg: None,
                 local_login_disabled: false,
                 two_factor_enabled: false,
                 two_factor_enforced: false,
@@ -3839,6 +3849,13 @@ impl Database {
             }
             s.sso_userinfo_url = next;
         }
+        if let Some(ref v) = patch.sso_jwks_url {
+            let next = v.trim().to_string();
+            if next != s.sso_jwks_url {
+                sso_changed = true;
+            }
+            s.sso_jwks_url = next;
+        }
         if let Some(ref v) = patch.sso_client_id {
             let next = v.trim().to_string();
             if next != s.sso_client_id {
@@ -3875,6 +3892,7 @@ impl Database {
 
         if sso_changed {
             s.sso_tested_at = None;
+            s.sso_last_verified_alg = None;
             s.local_login_disabled = false;
         }
 
@@ -3934,6 +3952,7 @@ impl Database {
         Self::set_setting_locked(&conn, "sso_auth_url", &s.sso_auth_url)?;
         Self::set_setting_locked(&conn, "sso_token_url", &s.sso_token_url)?;
         Self::set_setting_locked(&conn, "sso_userinfo_url", &s.sso_userinfo_url)?;
+        Self::set_setting_locked(&conn, "sso_jwks_url", &s.sso_jwks_url)?;
         Self::set_setting_locked(&conn, "sso_client_id", &s.sso_client_id)?;
         if let Some((ref enc, ref nonce)) = s.sso_client_secret_enc {
             Self::set_setting_locked(&conn, "sso_client_secret_enc", &STANDARD.encode(enc))?;
@@ -3952,6 +3971,11 @@ impl Database {
             &conn,
             "sso_tested_at",
             s.sso_tested_at.as_deref().unwrap_or(""),
+        )?;
+        Self::set_setting_locked(
+            &conn,
+            "sso_last_verified_alg",
+            s.sso_last_verified_alg.as_deref().unwrap_or(""),
         )?;
         Self::set_setting_locked(
             &conn,
@@ -3989,11 +4013,21 @@ impl Database {
         Ok(s)
     }
 
-    pub fn mark_sso_tested(&self) -> Result<AuthPolicySettings, String> {
+    pub fn mark_sso_tested(&self, verified_alg: Option<&str>) -> Result<AuthPolicySettings, String> {
         let conn = self.conn.lock().map_err(|_| "DB Lock Fehler".to_string())?;
         let now = Utc::now().to_rfc3339();
         Self::set_setting_locked(&conn, "sso_tested_at", &now)?;
+        Self::set_setting_locked(&conn, "sso_last_verified_alg", verified_alg.unwrap_or(""))?;
         Ok(Self::read_auth_policy_locked(&conn))
+    }
+
+    pub fn record_sso_verified_alg(&self, verified_alg: &str) {
+        if verified_alg.trim().is_empty() {
+            return;
+        }
+        if let Ok(conn) = self.conn.lock() {
+            let _ = Self::set_setting_locked(&conn, "sso_last_verified_alg", verified_alg.trim());
+        }
     }
 
     pub fn find_or_create_sso_user(
@@ -5142,11 +5176,13 @@ impl Database {
             "ssoAuthUrl": policy.sso_auth_url,
             "ssoTokenUrl": policy.sso_token_url,
             "ssoUserinfoUrl": policy.sso_userinfo_url,
+            "ssoJwksUrl": policy.sso_jwks_url,
             "ssoClientId": policy.sso_client_id,
             "ssoClientSecret": sso_client_secret,
             "ssoScopes": policy.sso_scopes,
             "ssoAutoCreateUsers": policy.sso_auto_create_users,
             "ssoTestedAt": policy.sso_tested_at,
+            "ssoLastVerifiedAlg": policy.sso_last_verified_alg,
             "localLoginDisabled": policy.local_login_disabled,
             "twoFactorEnabled": policy.two_factor_enabled,
             "twoFactorEnforced": policy.two_factor_enforced,
@@ -5839,6 +5875,7 @@ impl Database {
             Self::set_setting_locked(&conn, "sso_auth_url", &get_s("ssoAuthUrl", ""))?;
             Self::set_setting_locked(&conn, "sso_token_url", &get_s("ssoTokenUrl", ""))?;
             Self::set_setting_locked(&conn, "sso_userinfo_url", &get_s("ssoUserinfoUrl", ""))?;
+            Self::set_setting_locked(&conn, "sso_jwks_url", &get_s("ssoJwksUrl", ""))?;
             Self::set_setting_locked(&conn, "sso_client_id", &get_s("ssoClientId", ""))?;
             if let Some(secret) = settings
                 .get("ssoClientSecret")
@@ -5868,6 +5905,13 @@ impl Database {
             )?;
             if let Some(tested) = settings.get("ssoTestedAt").and_then(|v| v.as_str()) {
                 Self::set_setting_locked(&conn, "sso_tested_at", tested)?;
+            } else {
+                Self::set_setting_locked(&conn, "sso_tested_at", "")?;
+            }
+            if let Some(alg) = settings.get("ssoLastVerifiedAlg").and_then(|v| v.as_str()) {
+                Self::set_setting_locked(&conn, "sso_last_verified_alg", alg)?;
+            } else {
+                Self::set_setting_locked(&conn, "sso_last_verified_alg", "")?;
             }
             Self::set_setting_locked(
                 &conn,

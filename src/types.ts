@@ -140,12 +140,15 @@ export interface AdminAuthSettings {
   ssoAuthUrl: string;
   ssoTokenUrl: string;
   ssoUserinfoUrl: string;
+  ssoJwksUrl?: string;
   ssoClientId: string;
   ssoHasClientSecret: boolean;
   ssoScopes: string;
   ssoAutoCreateUsers: boolean;
   ssoConfigured: boolean;
   ssoTestedAt: string | null;
+  ssoLastVerifiedAlg?: string | null;
+  supportedSsoSigningAlgs?: string[];
   localLoginDisabled: boolean;
   twoFactorEnabled: boolean;
   twoFactorEnforced: boolean;

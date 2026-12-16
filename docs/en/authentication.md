@@ -72,16 +72,18 @@ Inside every non-admin user group, administrators can assign **one or more SSH C
 
 ## OIDC / OAuth 2.0 Single Sign-On (SSO)
 
-Configure SSO under **Admin → Authentication & SSO**. SSH Console uses the **Authorization Code Flow with PKCE (`S256`)** and supports any standards-compliant IdP (Keycloak, Authentik, Microsoft Entra ID, Google Workspace, Okta, GitLab, Zitadel, etc.).
+Configure SSO under **Admin → Authentication & SSO**. SSH Console uses the **Authorization Code Flow with PKCE (`S256`)**, **OIDC nonce binding**, and **cryptographic JWKS signature verification of ID tokens**, supporting any standards-compliant IdP—including **Pocket ID (with Post-Quantum `ML-DSA-65` and `ML-DSA-87` signing per NIST FIPS 204 / RFC 9964 `AKP` JWKs)**, Keycloak, Authentik, Microsoft Entra ID, Google Workspace, Okta, GitLab, and Zitadel.
+
+Supported ID-token signing algorithms: **`ML-DSA-65`**, **`ML-DSA-87`** (Post-Quantum), plus **`RS256/384/512`**, **`PS256/384/512`**, **`ES256/384/512`**, and **`EdDSA`**. Unsigned tokens (`alg=none`) and invalid `iss`/`aud`/`nonce`/`exp` claims are rejected server-side; on key rotation (e.g. `pocket-id key-rotate --alg ML-DSA-65`), the JWKS cache refreshes automatically.
 
 ### Setup Steps
 
 1. Set **Public URL** to your external HTTPS address (e.g. `https://ssh.example.net`).
 2. Copy the displayed **Callback URL** (`https://ssh.example.net/api/auth/sso/callback`) and register it as an allowed Redirect URI in your Identity Provider.
-3. Enter the **Issuer URL** (e.g. `https://idp.example.net/realms/infra`) and click **Auto-Discover** to populate the Authorization, Token, and Userinfo endpoints automatically (or enter them manually).
+3. Enter the **Issuer URL** (e.g. `https://id.example.net` for Pocket ID or `https://idp.example.net/realms/infra`) and click **Auto-Discover Endpoints** to populate the Authorization, Token, UserInfo, and **JWKS URL** along with advertised Post-Quantum algorithms.
 4. Enter **Client ID**, **Client Secret** (encrypted at rest via AES-256-GCM), **Provider Display Name**, and **Scopes** (default: `openid profile email`).
 5. Optional: Enable **Auto-create users on first SSO login** (newly created accounts always receive the standard user group, never `admin`).
-6. Save settings and click **Test SSO Connection** to verify a real sign-in handshake.
+6. Save settings and click **Test SSO Connection Now** to verify a real sign-in handshake including cryptographic signature verification (the verified algorithm, such as `ML-DSA-65 (Post-Quantum)`, is shown in the status panel).
 
 ### Anti-Lockout Protection
 

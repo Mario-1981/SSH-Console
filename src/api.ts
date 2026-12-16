@@ -369,6 +369,7 @@ export const api = {
     ssoAuthUrl?: string;
     ssoTokenUrl?: string;
     ssoUserinfoUrl?: string;
+    ssoJwksUrl?: string;
     ssoClientId?: string;
     ssoClientSecret?: string;
     clearSsoClientSecret?: boolean;
@@ -398,6 +399,8 @@ export const api = {
         authorizationEndpoint: string;
         tokenEndpoint: string;
         userinfoEndpoint: string;
+        jwksUri?: string;
+        idTokenSigningAlgs?: string[];
       };
     }>('/api/admin/auth/sso/discover', {
       method: 'POST',

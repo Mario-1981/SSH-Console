@@ -1,14 +1,36 @@
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use chrono::{Duration, Utc};
+use fips204::ml_dsa_65;
+use fips204::ml_dsa_87;
+use fips204::traits::{SerDes, Verifier};
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+
+pub const SUPPORTED_OIDC_SIGNING_ALGS: &[&str] = &[
+    "ML-DSA-65",
+    "ML-DSA-87",
+    "RS256",
+    "RS384",
+    "RS512",
+    "PS256",
+    "PS384",
+    "PS512",
+    "ES256",
+    "ES384",
+    "ES512",
+    "EdDSA",
+];
+
+pub fn is_post_quantum_oidc_alg(alg: &str) -> bool {
+    matches!(alg, "ML-DSA-65" | "ML-DSA-87")
+}
 
 // ── Pure-Rust RFC 3174 SHA-1 + HMAC-SHA1 + Base32 + RFC 6238 TOTP ───────────
 
@@ -242,6 +264,7 @@ pub fn generate_recovery_codes(count: usize) -> (Vec<String>, Vec<String>) {
 pub struct SsoStateEntry {
     pub mode: String, // "login" | "test"
     pub code_verifier: String,
+    pub nonce: Option<String>,
     pub redirect_uri: String,
     pub expires_at: i64,
 }
@@ -291,11 +314,21 @@ fn random_hex(len: usize) -> String {
 }
 
 impl AuthChallengeStore {
-    pub fn create_sso_state(&self, mode: &str, redirect_uri: &str) -> (String, String) {
+    pub fn create_sso_state(
+        &self,
+        mode: &str,
+        redirect_uri: &str,
+        include_nonce: bool,
+    ) -> (String, String, Option<String>) {
         let now = Utc::now().timestamp();
         let state = random_b64url(24);
         let code_verifier = random_b64url(32);
         let code_challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(code_verifier.as_bytes()));
+        let nonce = if include_nonce {
+            Some(random_b64url(24))
+        } else {
+            None
+        };
         let mut guard = self.sso_states.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| v.expires_at > now);
         guard.insert(
@@ -303,11 +336,12 @@ impl AuthChallengeStore {
             SsoStateEntry {
                 mode: mode.to_string(),
                 code_verifier,
+                nonce: nonce.clone(),
                 redirect_uri: redirect_uri.to_string(),
                 expires_at: (Utc::now() + Duration::minutes(10)).timestamp(),
             },
         );
-        (state, code_challenge)
+        (state, code_challenge, nonce)
     }
 
     pub fn consume_sso_state(&self, state: &str) -> Option<SsoStateEntry> {
@@ -454,6 +488,8 @@ pub struct OidcDiscoveryResult {
     pub authorization_endpoint: String,
     pub token_endpoint: String,
     pub userinfo_endpoint: String,
+    pub jwks_uri: String,
+    pub id_token_signing_algs: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,6 +498,8 @@ pub struct SsoProfile {
     pub username: String,
     pub display_name: String,
     pub email: String,
+    pub id_token_alg: Option<String>,
+    pub id_token_post_quantum: bool,
 }
 
 async fn curl_get_json(url: &str, bearer_token: Option<&str>) -> Result<Value, String> {
@@ -505,6 +543,9 @@ async fn curl_get_json(url: &str, bearer_token: Option<&str>) -> Result<Value, S
             stdout.trim()
         ));
     }
+    if output.stdout.len() > 512 * 1024 {
+        return Err("Antwort des SSO-Anbieters überschreitet die maximal zulässige Größe.".into());
+    }
     serde_json::from_slice::<Value>(&output.stdout)
         .map_err(|e| format!("Ungültige JSON-Antwort vom SSO-Anbieter: {e}"))
 }
@@ -547,6 +588,16 @@ async fn curl_post_form_json(url: &str, form_body: &str) -> Result<Value, String
         .map_err(|e| format!("Ungültige Token-JSON-Antwort: {e}"))
 }
 
+fn jwks_cache() -> &'static Mutex<HashMap<String, (Vec<Value>, i64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Vec<Value>, i64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn discovery_jwks_cache() -> &'static Mutex<HashMap<String, (String, i64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, String> {
     let clean = validate_external_url(issuer_url)?;
     if clean.is_empty() {
@@ -571,29 +622,624 @@ pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, Stri
         .get("userinfo_endpoint")
         .and_then(|v| v.as_str())
         .unwrap_or("");
+    let jwks_raw = doc
+        .get("jwks_uri")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let jwks_uri = if jwks_raw.trim().is_empty() {
+        String::new()
+    } else {
+        validate_external_url(jwks_raw)?
+    };
+    let id_token_signing_algs: Vec<String> = doc
+        .get("id_token_signing_alg_values_supported")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
     let issuer = doc
         .get("issuer")
         .and_then(|v| v.as_str())
         .unwrap_or(trimmed);
+
+    if !jwks_uri.is_empty() {
+        let exp = (Utc::now() + Duration::minutes(10)).timestamp();
+        let mut guard = discovery_jwks_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            issuer.trim_end_matches('/').to_string(),
+            (jwks_uri.clone(), exp),
+        );
+    }
 
     Ok(OidcDiscoveryResult {
         issuer: issuer.to_string(),
         authorization_endpoint: validate_external_url(auth_ep)?,
         token_endpoint: validate_external_url(token_ep)?,
         userinfo_endpoint: validate_external_url(userinfo_ep)?,
+        jwks_uri,
+        id_token_signing_algs,
     })
 }
 
-fn decode_jwt_claims(jwt: &str) -> Option<serde_json::Map<String, Value>> {
-    let part = jwt.split('.').nth(1)?;
-    let bytes = URL_SAFE_NO_PAD.decode(part).ok()?;
-    serde_json::from_slice::<Value>(&bytes)
-        .ok()?
-        .as_object()
-        .cloned()
+async fn resolve_jwks_uri(jwks_url: &str, issuer_url: &str) -> Result<String, String> {
+    let direct = jwks_url.trim();
+    if !direct.is_empty() {
+        return validate_external_url(direct);
+    }
+    let issuer = issuer_url.trim().trim_end_matches('/');
+    if issuer.is_empty() {
+        return Ok(String::new());
+    }
+    let now = Utc::now().timestamp();
+    {
+        let guard = discovery_jwks_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some((uri, exp)) = guard.get(issuer) {
+            if *exp > now {
+                return Ok(uri.clone());
+            }
+        }
+    }
+    let discovered = discover_oidc(issuer).await?;
+    if !discovered.jwks_uri.is_empty() {
+        let exp = (Utc::now() + Duration::minutes(10)).timestamp();
+        let mut guard = discovery_jwks_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.insert(issuer.to_string(), (discovered.jwks_uri.clone(), exp));
+    }
+    Ok(discovered.jwks_uri)
 }
 
+async fn fetch_jwks_keys(jwks_uri: &str, force_refresh: bool) -> Result<Vec<Value>, String> {
+    let safe_uri = validate_external_url(jwks_uri)?;
+    let now = Utc::now().timestamp();
+    if !force_refresh {
+        let guard = jwks_cache().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((keys, exp)) = guard.get(&safe_uri) {
+            if *exp > now {
+                return Ok(keys.clone());
+            }
+        }
+    }
+    let doc = curl_get_json(&safe_uri, None).await?;
+    let keys = doc
+        .get("keys")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| "JWKS-Antwort enthält kein gültiges keys-Array.".to_string())?
+        .iter()
+        .filter(|v| v.is_object())
+        .cloned()
+        .collect::<Vec<Value>>();
+    let exp = (Utc::now() + Duration::minutes(5)).timestamp();
+    {
+        let mut guard = jwks_cache().lock().unwrap_or_else(|e| e.into_inner());
+        guard.insert(safe_uri, (keys.clone(), exp));
+    }
+    Ok(keys)
+}
+
+fn decode_b64url_flex(input: &str) -> Result<Vec<u8>, String> {
+    let trimmed = input.trim().trim_end_matches('=');
+    URL_SAFE_NO_PAD
+        .decode(trimmed)
+        .map_err(|_| "Ungültige Base64URL-Kodierung.".to_string())
+}
+
+fn encode_spki_pem(spki_der: &[u8]) -> String {
+    let b64 = STANDARD.encode(spki_der);
+    let mut pem = String::from("-----BEGIN PUBLIC KEY-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap_or(""));
+        pem.push('\n');
+    }
+    pem.push_str("-----END PUBLIC KEY-----\n");
+    pem
+}
+
+fn jwk_str<'a>(jwk: &'a Value, key: &str) -> Option<&'a str> {
+    jwk.get(key)
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_ml_dsa_pubkey_from_jwk(jwk: &Value, alg: &str, expected_len: usize) -> Option<Vec<u8>> {
+    if let Some(jwk_alg) = jwk_str(jwk, "alg") {
+        if jwk_alg != alg {
+            return None;
+        }
+    }
+    let kty = jwk_str(jwk, "kty")?;
+    let raw_b64 = if kty == "AKP" {
+        jwk_str(jwk, "pub").or_else(|| jwk_str(jwk, "x"))?
+    } else if kty == "OKP" && jwk_str(jwk, "alg") == Some(alg) {
+        jwk_str(jwk, "x")?
+    } else {
+        return None;
+    };
+    let bytes = decode_b64url_flex(raw_b64).ok()?;
+    if bytes.len() == expected_len {
+        Some(bytes)
+    } else {
+        None
+    }
+}
+
+fn verify_ml_dsa_jws(alg: &str, signing_input: &[u8], signature: &[u8], jwk: &Value) -> bool {
+    match alg {
+        "ML-DSA-65" => {
+            let Some(pub_bytes) = extract_ml_dsa_pubkey_from_jwk(jwk, alg, ml_dsa_65::PK_LEN)
+            else {
+                return false;
+            };
+            let pk_arr: [u8; ml_dsa_65::PK_LEN] = match pub_bytes.try_into() {
+                Ok(a) => a,
+                Err(_) => return false,
+            };
+            let sig_arr: [u8; ml_dsa_65::SIG_LEN] = match signature.try_into() {
+                Ok(a) => a,
+                Err(_) => return false,
+            };
+            let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(&pk_arr) else {
+                return false;
+            };
+            pk.verify(signing_input, &sig_arr, &[])
+        }
+        "ML-DSA-87" => {
+            let Some(pub_bytes) = extract_ml_dsa_pubkey_from_jwk(jwk, alg, ml_dsa_87::PK_LEN)
+            else {
+                return false;
+            };
+            let pk_arr: [u8; ml_dsa_87::PK_LEN] = match pub_bytes.try_into() {
+                Ok(a) => a,
+                Err(_) => return false,
+            };
+            let sig_arr: [u8; ml_dsa_87::SIG_LEN] = match signature.try_into() {
+                Ok(a) => a,
+                Err(_) => return false,
+            };
+            let Ok(pk) = ml_dsa_87::PublicKey::try_from_bytes(&pk_arr) else {
+                return false;
+            };
+            pk.verify(signing_input, &sig_arr, &[])
+        }
+        _ => false,
+    }
+}
+
+fn left_pad_coord(raw: &[u8], target_len: usize) -> Option<Vec<u8>> {
+    if raw.len() > target_len {
+        return None;
+    }
+    let mut out = vec![0u8; target_len];
+    out[target_len - raw.len()..].copy_from_slice(raw);
+    Some(out)
+}
+
+fn jwk_classical_to_spki_pem(alg: &str, jwk: &Value) -> Option<String> {
+    let kty = jwk_str(jwk, "kty")?;
+    match alg {
+        "RS256" | "RS384" | "RS512" | "PS256" | "PS384" | "PS512" => {
+            if kty != "RSA" {
+                return None;
+            }
+            let n = decode_b64url_flex(jwk_str(jwk, "n")?).ok()?;
+            let e = decode_b64url_flex(jwk_str(jwk, "e")?).ok()?;
+            let mut rsa_inner = Vec::new();
+            rsa_inner.extend_from_slice(&der_unsigned_int(&n));
+            rsa_inner.extend_from_slice(&der_unsigned_int(&e));
+            let rsa_pub_der = der_tlv(0x30, &rsa_inner);
+            let alg_id: &[u8] = &[
+                0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01,
+                0x05, 0x00,
+            ];
+            let mut bit_str = Vec::with_capacity(1 + rsa_pub_der.len());
+            bit_str.push(0x00);
+            bit_str.extend_from_slice(&rsa_pub_der);
+            let mut seq = Vec::new();
+            seq.extend_from_slice(alg_id);
+            seq.extend_from_slice(&der_tlv(0x03, &bit_str));
+            Some(encode_spki_pem(&der_tlv(0x30, &seq)))
+        }
+        "ES256" | "ES384" | "ES512" => {
+            if kty != "EC" {
+                return None;
+            }
+            let (expected_crv, coord_len, alg_id): (&str, usize, &[u8]) = match alg {
+                "ES256" => (
+                    "P-256",
+                    32,
+                    &[
+                        0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+                        0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07,
+                    ],
+                ),
+                "ES384" => (
+                    "P-384",
+                    48,
+                    &[
+                        0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+                        0x05, 0x2b, 0x81, 0x04, 0x00, 0x22,
+                    ],
+                ),
+                "ES512" => (
+                    "P-521",
+                    66,
+                    &[
+                        0x30, 0x10, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06,
+                        0x05, 0x2b, 0x81, 0x04, 0x00, 0x23,
+                    ],
+                ),
+                _ => return None,
+            };
+            if jwk_str(jwk, "crv") != Some(expected_crv) {
+                return None;
+            }
+            let x = left_pad_coord(&decode_b64url_flex(jwk_str(jwk, "x")?).ok()?, coord_len)?;
+            let y = left_pad_coord(&decode_b64url_flex(jwk_str(jwk, "y")?).ok()?, coord_len)?;
+            let mut bit_str = Vec::with_capacity(2 + 2 * coord_len);
+            bit_str.push(0x00);
+            bit_str.push(0x04);
+            bit_str.extend_from_slice(&x);
+            bit_str.extend_from_slice(&y);
+            let mut seq = Vec::new();
+            seq.extend_from_slice(alg_id);
+            seq.extend_from_slice(&der_tlv(0x03, &bit_str));
+            Some(encode_spki_pem(&der_tlv(0x30, &seq)))
+        }
+        "EdDSA" => {
+            if kty != "OKP" {
+                return None;
+            }
+            let crv = jwk_str(jwk, "crv")?;
+            let x = decode_b64url_flex(jwk_str(jwk, "x")?).ok()?;
+            let mut spki_der = Vec::new();
+            match crv {
+                "Ed25519" if x.len() == 32 => {
+                    spki_der.extend_from_slice(&[
+                        0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+                    ]);
+                    spki_der.extend_from_slice(&x);
+                }
+                "Ed448" if x.len() == 57 => {
+                    spki_der.extend_from_slice(&[
+                        0x30, 0x43, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x71, 0x03, 0x3a, 0x00,
+                    ]);
+                    spki_der.extend_from_slice(&x);
+                }
+                _ => return None,
+            }
+            Some(encode_spki_pem(&spki_der))
+        }
+        _ => None,
+    }
+}
+
+async fn verify_jws_signature_with_jwk(
+    alg: &str,
+    signing_input: &[u8],
+    signature: &[u8],
+    jwk: &Value,
+) -> bool {
+    if let Some(use_val) = jwk_str(jwk, "use") {
+        if use_val != "sig" {
+            return false;
+        }
+    }
+    if let Some(ops) = jwk.get("key_ops").and_then(|v| v.as_array()) {
+        if !ops.iter().any(|v| v.as_str() == Some("verify")) {
+            return false;
+        }
+    }
+    if let Some(jwk_alg) = jwk_str(jwk, "alg") {
+        if jwk_alg != alg {
+            return false;
+        }
+    }
+
+    if matches!(alg, "ML-DSA-65" | "ML-DSA-87") {
+        return verify_ml_dsa_jws(alg, signing_input, signature, jwk);
+    }
+
+    let Some(spki_pem) = jwk_classical_to_spki_pem(alg, jwk) else {
+        return false;
+    };
+
+    let sig_payload: Vec<u8> = match alg {
+        "ES256" | "ES384" | "ES512" => {
+            let coord_len = match alg {
+                "ES256" => 32usize,
+                "ES384" => 48usize,
+                "ES512" => 66usize,
+                _ => return false,
+            };
+            if signature.len() != coord_len * 2 {
+                return false;
+            }
+            let mut inner = Vec::new();
+            inner.extend_from_slice(&der_unsigned_int(&signature[..coord_len]));
+            inner.extend_from_slice(&der_unsigned_int(&signature[coord_len..]));
+            der_tlv(0x30, &inner)
+        }
+        _ => signature.to_vec(),
+    };
+
+    let Ok(tmp_dir) = tempfile::tempdir() else {
+        return false;
+    };
+    let pub_path = tmp_dir.path().join("pub.pem");
+    let sig_path = tmp_dir.path().join("sig.bin");
+    let msg_path = tmp_dir.path().join("msg.bin");
+    if std::fs::write(&pub_path, spki_pem.as_bytes()).is_err()
+        || std::fs::write(&sig_path, &sig_payload).is_err()
+        || std::fs::write(&msg_path, signing_input).is_err()
+    {
+        return false;
+    }
+
+    let mut cmd = Command::new("/usr/bin/openssl");
+    match alg {
+        "RS256" | "ES256" => {
+            cmd.args(["dgst", "-sha256", "-verify"])
+                .arg(&pub_path)
+                .arg("-signature")
+                .arg(&sig_path)
+                .arg(&msg_path);
+        }
+        "RS384" | "ES384" => {
+            cmd.args(["dgst", "-sha384", "-verify"])
+                .arg(&pub_path)
+                .arg("-signature")
+                .arg(&sig_path)
+                .arg(&msg_path);
+        }
+        "RS512" | "ES512" => {
+            cmd.args(["dgst", "-sha512", "-verify"])
+                .arg(&pub_path)
+                .arg("-signature")
+                .arg(&sig_path)
+                .arg(&msg_path);
+        }
+        "PS256" => {
+            cmd.args([
+                "dgst",
+                "-sha256",
+                "-sigopt",
+                "rsa_padding_mode:pss",
+                "-sigopt",
+                "rsa_pss_saltlen:digest",
+                "-verify",
+            ])
+            .arg(&pub_path)
+            .arg("-signature")
+            .arg(&sig_path)
+            .arg(&msg_path);
+        }
+        "PS384" => {
+            cmd.args([
+                "dgst",
+                "-sha384",
+                "-sigopt",
+                "rsa_padding_mode:pss",
+                "-sigopt",
+                "rsa_pss_saltlen:digest",
+                "-verify",
+            ])
+            .arg(&pub_path)
+            .arg("-signature")
+            .arg(&sig_path)
+            .arg(&msg_path);
+        }
+        "PS512" => {
+            cmd.args([
+                "dgst",
+                "-sha512",
+                "-sigopt",
+                "rsa_padding_mode:pss",
+                "-sigopt",
+                "rsa_pss_saltlen:digest",
+                "-verify",
+            ])
+            .arg(&pub_path)
+            .arg("-signature")
+            .arg(&sig_path)
+            .arg(&msg_path);
+        }
+        "EdDSA" => {
+            cmd.args(["pkeyutl", "-verify", "-pubin", "-inkey"])
+                .arg(&pub_path)
+                .args(["-rawin", "-in"])
+                .arg(&msg_path)
+                .arg("-sigfile")
+                .arg(&sig_path);
+        }
+        _ => return false,
+    }
+
+    match cmd.output().await {
+        Ok(out) => out.status.success(),
+        Err(_) => false,
+    }
+}
+
+async fn verify_oidc_id_token_with_keys(
+    id_token: &str,
+    keys: &[Value],
+    issuer_url: &str,
+    client_id: &str,
+    expected_nonce: Option<&str>,
+) -> Result<(serde_json::Map<String, Value>, String), String> {
+    let parts: Vec<&str> = id_token.split('.').collect();
+    if parts.len() != 3 || parts[0].is_empty() || parts[1].is_empty() || parts[2].is_empty() {
+        return Err("Ungültiges ID-Token-Format (erwartet kompaktes JWS mit 3 Segmenten).".into());
+    }
+    let header_bytes = decode_b64url_flex(parts[0])?;
+    let payload_bytes = decode_b64url_flex(parts[1])?;
+    let sig_bytes = decode_b64url_flex(parts[2])?;
+
+    let header: Value = serde_json::from_slice(&header_bytes)
+        .map_err(|_| "ID-Token-Header konnte nicht dekodiert werden.".to_string())?;
+    let claims = serde_json::from_slice::<Value>(&payload_bytes)
+        .map_err(|_| "ID-Token-Payload konnte nicht dekodiert werden.".to_string())?
+        .as_object()
+        .cloned()
+        .ok_or_else(|| "ID-Token-Payload ist kein gültiges JSON-Objekt.".to_string())?;
+
+    let alg = header
+        .get("alg")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .unwrap_or("");
+    if alg.is_empty() || alg.eq_ignore_ascii_case("none") {
+        return Err("Unsignierte ID-Tokens (alg=none) werden aus Sicherheitsgründen abgelehnt.".into());
+    }
+    if !SUPPORTED_OIDC_SIGNING_ALGS.contains(&alg) {
+        return Err(format!(
+            "Nicht unterstützter ID-Token-Signaturalgorithmus „{alg}“. Unterstützt werden ML-DSA-65, ML-DSA-87, RS256/384/512, PS256/384/512, ES256/384/512 und EdDSA."
+        ));
+    }
+
+    let kid = header
+        .get("kid")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+
+    let candidates: Vec<&Value> = if let Some(k) = kid {
+        keys.iter()
+            .filter(|jwk| jwk_str(jwk, "kid") == Some(k))
+            .collect()
+    } else {
+        keys.iter().collect()
+    };
+
+    if candidates.is_empty() {
+        return Err(if let Some(k) = kid {
+            format!("Kein passender öffentlicher Schlüssel (kid=„{k}“) im JWKS des SSO-Anbieters gefunden.")
+        } else {
+            "JWKS des SSO-Anbieters enthält keine passenden Signaturschlüssel.".into()
+        });
+    }
+
+    let signing_input = format!("{}.{}", parts[0], parts[1]);
+    let mut sig_ok = false;
+    for jwk in candidates {
+        if verify_jws_signature_with_jwk(alg, signing_input.as_bytes(), &sig_bytes, jwk).await {
+            sig_ok = true;
+            break;
+        }
+    }
+    if !sig_ok {
+        return Err(format!(
+            "Kryptografische Verifikation der ID-Token-Signatur ({alg}) ist fehlgeschlagen."
+        ));
+    }
+
+    let now_sec = Utc::now().timestamp();
+    let skew_sec = 60i64;
+    let exp = claims
+        .get("exp")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+        .ok_or_else(|| "ID-Token enthält keinen gültigen Ablaufzeitpunkt (exp).".to_string())?;
+    if now_sec > exp + skew_sec {
+        return Err("ID-Token ist abgelaufen (exp).".into());
+    }
+    if let Some(nbf) = claims
+        .get("nbf")
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|f| f as i64)))
+    {
+        if now_sec + skew_sec < nbf {
+            return Err("ID-Token ist noch nicht gültig (nbf).".into());
+        }
+    }
+
+    let aud_valid = match claims.get("aud") {
+        Some(Value::String(s)) => s == client_id,
+        Some(Value::Array(arr)) => {
+            let contains = arr.iter().any(|v| v.as_str() == Some(client_id));
+            let azp_ok = arr.len() == 1
+                || claims.get("azp").is_none()
+                || claims.get("azp").and_then(|v| v.as_str()) == Some(client_id);
+            contains && azp_ok
+        }
+        _ => false,
+    };
+    if !aud_valid {
+        return Err(
+            "ID-Token Audience (aud) stimmt nicht mit der konfigurierten Client-ID überein.".into(),
+        );
+    }
+
+    let expected_issuer = issuer_url.trim().trim_end_matches('/');
+    if !expected_issuer.is_empty() {
+        let token_issuer = claims
+            .get("iss")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().trim_end_matches('/'))
+            .unwrap_or("");
+        if token_issuer != expected_issuer {
+            return Err(format!(
+                "ID-Token Issuer (iss) stimmt nicht überein (erwartet: {expected_issuer})."
+            ));
+        }
+    }
+
+    if let Some(exp_nonce) = expected_nonce {
+        let tok_nonce = claims.get("nonce").and_then(|v| v.as_str()).unwrap_or("");
+        if tok_nonce.is_empty() || !ct_eq(tok_nonce.as_bytes(), exp_nonce.as_bytes()) {
+            return Err("ID-Token Nonce stimmt nicht mit der SSO-Anfrage überein.".into());
+        }
+    }
+
+    Ok((claims, alg.to_string()))
+}
+
+async fn verify_oidc_id_token(
+    id_token: &str,
+    jwks_url: &str,
+    issuer_url: &str,
+    client_id: &str,
+    expected_nonce: Option<&str>,
+) -> Result<(serde_json::Map<String, Value>, String), String> {
+    let jwks_uri = resolve_jwks_uri(jwks_url, issuer_url).await?;
+    if jwks_uri.is_empty() {
+        return Err("Keine JWKS-URL verfügbar. Bitte OIDC Issuer-URL oder JWKS-URL konfigurieren, damit ID-Token-Signaturen (inkl. ML-DSA-65 / ML-DSA-87) verifiziert werden können.".into());
+    }
+    let keys = fetch_jwks_keys(&jwks_uri, false).await?;
+    match verify_oidc_id_token_with_keys(id_token, &keys, issuer_url, client_id, expected_nonce)
+        .await
+    {
+        Ok(res) => Ok(res),
+        Err(first_err) => {
+            if first_err.contains("JWKS") || first_err.contains("Signatur") {
+                let fresh_keys = fetch_jwks_keys(&jwks_uri, true).await?;
+                verify_oidc_id_token_with_keys(
+                    id_token,
+                    &fresh_keys,
+                    issuer_url,
+                    client_id,
+                    expected_nonce,
+                )
+                .await
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn exchange_sso_code_for_profile(
+    issuer_url: &str,
+    jwks_url: &str,
     token_url: &str,
     userinfo_url: &str,
     client_id: &str,
@@ -601,6 +1247,7 @@ pub async fn exchange_sso_code_for_profile(
     code: &str,
     code_verifier: &str,
     redirect_uri: &str,
+    expected_nonce: Option<&str>,
 ) -> Result<SsoProfile, String> {
     let token_ep = validate_external_url(token_url)?;
     let mut form = format!(
@@ -624,11 +1271,29 @@ pub async fn exchange_sso_code_for_profile(
     }
 
     let mut claims = serde_json::Map::new();
+    let mut verified_alg: Option<String> = None;
+    let mut verified_sub: Option<String> = None;
+
     if let Some(id_tok) = token_json.get("id_token").and_then(|v| v.as_str()) {
-        if let Some(map) = decode_jwt_claims(id_tok) {
+        let has_verification_source = !jwks_url.trim().is_empty() || !issuer_url.trim().is_empty();
+        if has_verification_source {
+            let (map, alg) =
+                verify_oidc_id_token(id_tok, jwks_url, issuer_url, client_id, expected_nonce)
+                    .await?;
+            if let Some(s) = map
+                .get("sub")
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                verified_sub = Some(s);
+            }
             for (k, v) in map {
                 claims.insert(k, v);
             }
+            verified_alg = Some(alg);
+        } else if userinfo_url.trim().is_empty() {
+            return Err("ID-Token kann ohne konfigurierte OIDC Issuer-URL oder JWKS-URL nicht kryptografisch geprüft werden.".into());
         }
     }
 
@@ -637,6 +1302,17 @@ pub async fn exchange_sso_code_for_profile(
             let ui_ep = validate_external_url(userinfo_url)?;
             if let Ok(ui_json) = curl_get_json(&ui_ep, Some(access_tok)).await {
                 if let Some(obj) = ui_json.as_object() {
+                    if let (Some(ref v_sub), Some(ui_sub)) = (
+                        verified_sub.as_ref(),
+                        obj.get("sub")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim())
+                            .filter(|s| !s.is_empty()),
+                    ) {
+                        if ui_sub != v_sub.as_str() {
+                            return Err("UserInfo-Subjekt (sub) stimmt nicht mit dem verifizierten ID-Token überein.".into());
+                        }
+                    }
                     for (k, v) in obj {
                         claims.insert(k.clone(), v.clone());
                     }
@@ -645,12 +1321,15 @@ pub async fn exchange_sso_code_for_profile(
         }
     }
 
-    let sub = claims
-        .get("sub")
-        .and_then(|v| v.as_str())
-        .or_else(|| claims.get("id").and_then(|v| v.as_str()))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
+    let sub = verified_sub
+        .or_else(|| {
+            claims
+                .get("sub")
+                .and_then(|v| v.as_str())
+                .or_else(|| claims.get("id").and_then(|v| v.as_str()))
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
         .ok_or_else(|| "SSO-Anbieter hat keine eindeutige Benutzer-ID (sub) geliefert.".to_string())?;
 
     let email = claims
@@ -700,11 +1379,18 @@ pub async fn exchange_sso_code_for_profile(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| username.clone());
 
+    let id_token_post_quantum = verified_alg
+        .as_deref()
+        .map(is_post_quantum_oidc_alg)
+        .unwrap_or(false);
+
     Ok(SsoProfile {
         sub,
         username,
         display_name: display_name.chars().take(64).collect(),
         email,
+        id_token_alg: verified_alg,
+        id_token_post_quantum,
     })
 }
 

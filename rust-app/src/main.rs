@@ -274,12 +274,15 @@ fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> se
         "ssoAuthUrl": policy.sso_auth_url,
         "ssoTokenUrl": policy.sso_token_url,
         "ssoUserinfoUrl": policy.sso_userinfo_url,
+        "ssoJwksUrl": policy.sso_jwks_url,
         "ssoClientId": policy.sso_client_id,
         "ssoHasClientSecret": policy.sso_client_secret_enc.is_some(),
         "ssoScopes": policy.sso_scopes,
         "ssoAutoCreateUsers": policy.sso_auto_create_users,
         "ssoConfigured": sso_configured,
         "ssoTestedAt": policy.sso_tested_at,
+        "ssoLastVerifiedAlg": policy.sso_last_verified_alg,
+        "supportedSsoSigningAlgs": auth_extra::SUPPORTED_OIDC_SIGNING_ALGS,
         "localLoginDisabled": local_disabled,
         "twoFactorEnabled": policy.two_factor_enabled,
         "twoFactorEnforced": policy.two_factor_enabled && policy.two_factor_enforced,
@@ -897,17 +900,18 @@ async fn api_sso_url(
     let auth_ep = auth_extra::validate_external_url(&policy.sso_auth_url)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     let redirect_uri = get_sso_callback_url(&headers);
-    let (sso_state, code_challenge) = state
-        .auth_challenges
-        .create_sso_state(mode, &redirect_uri);
-
-    let sep = if auth_ep.contains('?') { '&' } else { '?' };
     let scopes = if policy.sso_scopes.trim().is_empty() {
         "openid profile email"
     } else {
         policy.sso_scopes.trim()
     };
-    let full_url = format!(
+    let has_openid_scope = scopes.split_whitespace().any(|s| s == "openid");
+    let (sso_state, code_challenge, nonce) = state
+        .auth_challenges
+        .create_sso_state(mode, &redirect_uri, has_openid_scope);
+
+    let sep = if auth_ep.contains('?') { '&' } else { '?' };
+    let mut full_url = format!(
         "{auth_ep}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
         auth_extra::url_encode(&policy.sso_client_id),
         auth_extra::url_encode(&redirect_uri),
@@ -915,6 +919,9 @@ async fn api_sso_url(
         auth_extra::url_encode(&sso_state),
         auth_extra::url_encode(&code_challenge),
     );
+    if let Some(ref n) = nonce {
+        full_url.push_str(&format!("&nonce={}", auth_extra::url_encode(n)));
+    }
     Ok(Json(json!({
         "url": full_url,
         "callbackUrl": redirect_uri
@@ -972,6 +979,8 @@ async fn api_sso_callback(
     };
 
     let profile = match auth_extra::exchange_sso_code_for_profile(
+        &policy.sso_issuer_url,
+        &policy.sso_jwks_url,
         &policy.sso_token_url,
         &policy.sso_userinfo_url,
         &policy.sso_client_id,
@@ -979,6 +988,7 @@ async fn api_sso_callback(
         code,
         &state_entry.code_verifier,
         &state_entry.redirect_uri,
+        state_entry.nonce.as_deref(),
     )
     .await
     {
@@ -996,10 +1006,17 @@ async fn api_sso_callback(
     };
 
     if state_entry.mode == "test" {
-        match state.db.mark_sso_tested() {
+        match state.db.mark_sso_tested(profile.id_token_alg.as_deref()) {
             Ok(updated) => {
+                let alg_suffix = match profile.id_token_alg.as_deref() {
+                    Some(alg) if profile.id_token_post_quantum => {
+                        format!(" · Signatur verifiziert: {alg} (Post-Quantum)")
+                    }
+                    Some(alg) => format!(" · Signatur verifiziert: {alg}"),
+                    None => String::new(),
+                };
                 let info = format!(
-                    "Verbindung bestätigt für {} ({}). Dieses Fenster schließt sich automatisch.",
+                    "Verbindung bestätigt für {} ({}){alg_suffix}. Dieses Fenster schließt sich automatisch.",
                     profile.display_name,
                     if profile.email.is_empty() {
                         &profile.username
@@ -1013,6 +1030,8 @@ async fn api_sso_callback(
                         json!({
                             "type": "SSO_TEST_SUCCESS",
                             "testedAt": updated.sso_tested_at,
+                            "idTokenAlg": profile.id_token_alg,
+                            "idTokenPostQuantum": profile.id_token_post_quantum,
                             "profile": {
                                 "username": profile.username,
                                 "displayName": profile.display_name,
@@ -1035,6 +1054,10 @@ async fn api_sso_callback(
                 );
             }
         }
+    }
+
+    if let Some(ref alg) = profile.id_token_alg {
+        state.db.record_sso_verified_alg(alg);
     }
 
     let mut rand_pw = [0u8; 32];
@@ -1459,6 +1482,7 @@ async fn api_admin_patch_auth_settings(
         req.sso_auth_url.as_deref(),
         req.sso_token_url.as_deref(),
         req.sso_userinfo_url.as_deref(),
+        req.sso_jwks_url.as_deref(),
     ] {
         if let Some(u) = url_opt {
             if !u.trim().is_empty() {

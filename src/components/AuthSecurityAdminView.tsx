@@ -47,6 +47,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [ssoAuthUrl, setSsoAuthUrl] = useState('');
   const [ssoTokenUrl, setSsoTokenUrl] = useState('');
   const [ssoUserinfoUrl, setSsoUserinfoUrl] = useState('');
+  const [ssoJwksUrl, setSsoJwksUrl] = useState('');
   const [ssoClientId, setSsoClientId] = useState('');
   const [ssoClientSecret, setSsoClientSecret] = useState('');
   const [ssoHasClientSecret, setSsoHasClientSecret] = useState(false);
@@ -55,6 +56,8 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [ssoAutoCreateUsers, setSsoAutoCreateUsers] = useState(true);
   const [ssoConfigured, setSsoConfigured] = useState(false);
   const [ssoTestedAt, setSsoTestedAt] = useState<string | null>(null);
+  const [ssoLastVerifiedAlg, setSsoLastVerifiedAlg] = useState<string | null>(null);
+  const [discoveredSigningAlgs, setDiscoveredSigningAlgs] = useState<string[]>([]);
   const [localLoginDisabled, setLocalLoginDisabled] = useState(false);
   const [callbackUrl, setCallbackUrl] = useState('');
 
@@ -79,6 +82,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
     setSsoAuthUrl(a.ssoAuthUrl || '');
     setSsoTokenUrl(a.ssoTokenUrl || '');
     setSsoUserinfoUrl(a.ssoUserinfoUrl || '');
+    setSsoJwksUrl(a.ssoJwksUrl || '');
     setSsoClientId(a.ssoClientId || '');
     setSsoHasClientSecret(a.ssoHasClientSecret);
     setSsoClientSecret('');
@@ -87,6 +91,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
     setSsoAutoCreateUsers(a.ssoAutoCreateUsers);
     setSsoConfigured(a.ssoConfigured);
     setSsoTestedAt(a.ssoTestedAt);
+    setSsoLastVerifiedAlg(a.ssoLastVerifiedAlg ?? null);
     setLocalLoginDisabled(a.localLoginDisabled);
     setTwoFactorEnabled(a.twoFactorEnabled);
     setTwoFactorEnforced(a.twoFactorEnforced);
@@ -133,6 +138,8 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
       const data = event.data as {
         type?: string;
         testedAt?: string;
+        idTokenAlg?: string | null;
+        idTokenPostQuantum?: boolean;
         error?: string;
         profile?: { username?: string; displayName?: string; email?: string };
       };
@@ -141,10 +148,15 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
         setTestingSso(false);
         setError(null);
         const who = data.profile?.displayName || data.profile?.email || data.profile?.username || '';
+        const algInfo = data.idTokenAlg
+          ? data.idTokenPostQuantum
+            ? tr(` · Signatur: ${data.idTokenAlg} (Post-Quantum)`, ` · Signature: ${data.idTokenAlg} (Post-Quantum)`)
+            : tr(` · Signatur: ${data.idTokenAlg}`, ` · Signature: ${data.idTokenAlg}`)
+          : '';
         setSuccess(
           tr(
-            `SSO-Test erfolgreich abgeschlossen${who ? ` (${who})` : ''}. Die lokale Anmeldung kann jetzt bei Bedarf abgeschaltet werden.`,
-            `SSO test succeeded${who ? ` (${who})` : ''}. Local login can now be disabled if desired.`
+            `SSO-Test erfolgreich abgeschlossen${who ? ` (${who})` : ''}${algInfo}. Die lokale Anmeldung kann jetzt bei Bedarf abgeschaltet werden.`,
+            `SSO test succeeded${who ? ` (${who})` : ''}${algInfo}. Local login can now be disabled if desired.`
           )
         );
         void loadSettings();
@@ -175,11 +187,22 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
       setSsoAuthUrl(discovered.authorizationEndpoint);
       setSsoTokenUrl(discovered.tokenEndpoint);
       setSsoUserinfoUrl(discovered.userinfoEndpoint);
+      if (discovered.jwksUri !== undefined) {
+        setSsoJwksUrl(discovered.jwksUri || '');
+      }
+      const algs = Array.isArray(discovered.idTokenSigningAlgs) ? discovered.idTokenSigningAlgs : [];
+      setDiscoveredSigningAlgs(algs);
+      const pqAlgs = algs.filter((a) => a === 'ML-DSA-65' || a === 'ML-DSA-87');
       setSuccess(
-        tr(
-          'OIDC-Endpunkte erfolgreich automatisch ermittelt. Bitte anschließend speichern und testen.',
-          'OIDC endpoints discovered automatically. Save and test your configuration next.'
-        )
+        pqAlgs.length > 0
+          ? tr(
+              `OIDC-Endpunkte automatisch ermittelt. Post-Quantum-Signaturalgorithmen erkannt: ${pqAlgs.join(', ')}. Bitte anschließend speichern und testen.`,
+              `OIDC endpoints discovered automatically. Post-Quantum signing algorithms detected: ${pqAlgs.join(', ')}. Save and test your configuration next.`
+            )
+          : tr(
+              'OIDC-Endpunkte erfolgreich automatisch ermittelt. Bitte anschließend speichern und testen.',
+              'OIDC endpoints discovered automatically. Save and test your configuration next.'
+            )
       );
     } catch (err) {
       setError(
@@ -205,6 +228,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
         ssoAuthUrl,
         ssoTokenUrl,
         ssoUserinfoUrl,
+        ssoJwksUrl,
         ssoClientId,
         ...(ssoClientSecret.trim() ? { ssoClientSecret: ssoClientSecret.trim() } : {}),
         ...(clearSsoClientSecret ? { clearSsoClientSecret: true } : {}),
@@ -251,6 +275,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
         ssoAuthUrl,
         ssoTokenUrl,
         ssoUserinfoUrl,
+        ssoJwksUrl,
         ssoClientId,
         ...(ssoClientSecret.trim() ? { ssoClientSecret: ssoClientSecret.trim() } : {}),
         ...(clearSsoClientSecret ? { clearSsoClientSecret: true } : {}),
@@ -423,8 +448,8 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                 {tr(
-                  'Unterstützt Keycloak, Authentik, Microsoft Entra ID, Google Workspace, GitLab, Okta und jeden OIDC-Anbieter (mit PKCE S256).',
-                  'Supports Keycloak, Authentik, Microsoft Entra ID, Google Workspace, GitLab, Okta, and any OIDC provider (with PKCE S256).'
+                  'Unterstützt Pocket ID (inkl. Post-Quantum ML-DSA-65 / ML-DSA-87), Keycloak, Authentik, Microsoft Entra ID, Google Workspace, GitLab, Okta und jeden OIDC-Anbieter (mit PKCE S256 & JWKS-Signaturprüfung).',
+                  'Supports Pocket ID (including Post-Quantum ML-DSA-65 / ML-DSA-87), Keycloak, Authentik, Microsoft Entra ID, Google Workspace, GitLab, Okta, and any OIDC provider (with PKCE S256 & JWKS signature verification).'
                 )}
               </p>
             </div>
@@ -551,7 +576,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
             />
           </div>
 
-          <div className="md:col-span-2">
+          <div>
             <label htmlFor="sso-userinfo-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
               {tr('UserInfo-URL (empfohlen)', 'UserInfo URL (recommended)')}
             </label>
@@ -564,6 +589,50 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
               className="w-full px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
             />
           </div>
+
+          <div>
+            <label htmlFor="sso-jwks-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              {tr('JWKS-URL (für Signaturprüfung inkl. ML-DSA-65 / ML-DSA-87)', 'JWKS URL (for signature verification incl. ML-DSA-65 / ML-DSA-87)')}
+            </label>
+            <input
+              id="sso-jwks-url"
+              type="url"
+              value={ssoJwksUrl}
+              onChange={(e) => setSsoJwksUrl(e.target.value)}
+              placeholder="https://idp.example.com/.well-known/jwks.json"
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              {tr(
+                'Wird per Auto-Discovery automatisch geladen. Bleibt das Feld leer, wird die JWKS-URL bei Bedarf über die Issuer-URL ermittelt.',
+                'Filled automatically by Auto-Discovery. If left empty, the JWKS URL is resolved automatically via the Issuer URL.'
+              )}
+            </p>
+          </div>
+
+          {discoveredSigningAlgs.length > 0 && (
+            <div className="md:col-span-2 px-3.5 py-2.5 rounded-md bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 text-xs text-slate-700 dark:text-slate-300 flex flex-wrap items-center gap-2">
+              <span className="font-medium text-slate-800 dark:text-slate-200">
+                {tr('Vom IdP gemeldete ID-Token-Algorithmen:', 'IdP advertised ID-token algorithms:')}
+              </span>
+              {discoveredSigningAlgs.map((alg) => {
+                const isPq = alg === 'ML-DSA-65' || alg === 'ML-DSA-87';
+                return (
+                  <span
+                    key={alg}
+                    className={
+                      isPq
+                        ? 'inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[11px] font-medium bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                        : 'inline-flex items-center px-2 py-0.5 rounded font-mono text-[11px] bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                    }
+                  >
+                    {isPq && <Atom className="w-3 h-3" />}
+                    {alg}
+                  </span>
+                );
+              })}
+            </div>
+          )}
 
           <div>
             <label htmlFor="sso-client-id" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
@@ -646,15 +715,33 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
                 <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                   {tr('SSO-Verbindungstest (Voraussetzung zum Abschalten der lokalen Anmeldung)', 'SSO Connection Test (required before disabling local login)')}
                 </h3>
-                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
+                <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-2">
                   {ssoTestedAt ? (
-                    <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
-                      <CheckCircle2 className="w-3.5 h-3.5" />
-                      {tr(
-                        `Erfolgreich getestet am ${formatDateTime(ssoTestedAt)}`,
-                        `Verified on ${formatDateTime(ssoTestedAt)}`
+                    <>
+                      <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-400 font-medium">
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {tr(
+                          `Erfolgreich getestet am ${formatDateTime(ssoTestedAt)}`,
+                          `Verified on ${formatDateTime(ssoTestedAt)}`
+                        )}
+                      </span>
+                      {ssoLastVerifiedAlg && (
+                        <span
+                          className={
+                            ssoLastVerifiedAlg === 'ML-DSA-65' || ssoLastVerifiedAlg === 'ML-DSA-87'
+                              ? 'inline-flex items-center gap-1 px-2 py-0.5 rounded font-mono text-[11px] font-medium bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800/70'
+                              : 'inline-flex items-center px-2 py-0.5 rounded font-mono text-[11px] bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700'
+                          }
+                        >
+                          {(ssoLastVerifiedAlg === 'ML-DSA-65' || ssoLastVerifiedAlg === 'ML-DSA-87') && (
+                            <Atom className="w-3 h-3" />
+                          )}
+                          {ssoLastVerifiedAlg === 'ML-DSA-65' || ssoLastVerifiedAlg === 'ML-DSA-87'
+                            ? tr(`${ssoLastVerifiedAlg} (Post-Quantum)`, `${ssoLastVerifiedAlg} (Post-Quantum)`)
+                            : ssoLastVerifiedAlg}
+                        </span>
                       )}
-                    </span>
+                    </>
                   ) : (
                     tr(
                       'Noch nicht getestet. Änderungen an den SSO-URLs oder der Client-ID setzen den Teststatus aus Sicherheitsgründen zurück.',

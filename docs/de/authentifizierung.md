@@ -72,16 +72,18 @@ Innerhalb jeder Nicht-Admin-Benutzergruppe lassen sich **eine oder mehrere SSH-C
 
 ## OIDC / OAuth 2.0 Single Sign-On (SSO)
 
-Die Einrichtung erfolgt unter **Admin → Anmeldung & SSO**. SSH Console verwendet den **Authorization Code Flow mit PKCE (`S256`)** und unterstützt jeden standardkonformen Identity Provider (Keycloak, Authentik, Microsoft Entra ID, Google Workspace, Okta, GitLab, Zitadel u. a.).
+Die Einrichtung erfolgt unter **Admin → Anmeldung & SSO**. SSH Console verwendet den **Authorization Code Flow mit PKCE (`S256`)**, **OIDC-Nonce-Bindung** sowie **kryptografischer JWKS-Signaturprüfung der ID-Tokens** und unterstützt jeden standardkonformen Identity Provider – darunter **Pocket ID (inkl. Post-Quantum-Signaturalgorithmen `ML-DSA-65` und `ML-DSA-87` gemäß NIST FIPS 204 / RFC 9964 `AKP`-JWK)**, Keycloak, Authentik, Microsoft Entra ID, Google Workspace, Okta, GitLab und Zitadel.
+
+Unterstützte ID-Token-Signaturalgorithmen: **`ML-DSA-65`**, **`ML-DSA-87`** (Post-Quantum), sowie **`RS256/384/512`**, **`PS256/384/512`**, **`ES256/384/512`** und **`EdDSA`**. Unsignierte Tokens (`alg=none`) oder nicht übereinstimmende `iss`/`aud`/`nonce`/`exp`-Claims werden serverseitig abgelehnt; bei Schlüsselrotationen (z. B. `pocket-id key-rotate --alg ML-DSA-65`) wird der JWKS-Cache automatisch einmalig aktualisiert.
 
 ### Einrichtungsschritte
 
 1. Unter **Öffentliche URL** die externe HTTPS-Adresse eintragen (z. B. `https://ssh.example.net`).
 2. Die angezeigte **Callback-URL** (`https://ssh.example.net/api/auth/sso/callback`) kopieren und im Identity Provider als zulässige Redirect-URI hinterlegen.
-3. **Issuer-URL** eintragen (z. B. `https://idp.example.net/realms/infra`) und auf **Auto-Discovery** klicken, um Authorization-, Token- und Userinfo-Endpunkte automatisch zu übernehmen (oder manuell eingeben).
+3. **Issuer-URL** eintragen (z. B. `https://id.example.net` für Pocket ID oder `https://idp.example.net/realms/infra`) und auf **Endpunkte automatisch laden** klicken, um Authorization-, Token-, UserInfo- und **JWKS-URL** sowie gemeldete Post-Quantum-Algorithmen automatisch zu übernehmen.
 4. **Client-ID**, **Client-Secret** (wird mit AES-256-GCM verschlüsselt gespeichert), **Anzeigename des Anbieters** und **Scopes** (Standard: `openid profile email`) hinterlegen.
 5. Optional: **Neue Benutzer bei erstem SSO-Login automatisch anlegen** aktivieren (neue Konten erhalten immer die Standardgruppe `Standard-Benutzer`, niemals `admin`).
-6. Speichern und **SSO-Verbindung testen** ausführen, um einen echten Anmeldedurchlauf zu verifizieren.
+6. Speichern und **SSO-Verbindung jetzt testen** ausführen, um einen echten Anmeldedurchlauf inklusive Signaturprüfung zu verifizieren (der erkannte Signaturalgorithmus, z. B. `ML-DSA-65 (Post-Quantum)`, wird im Status angezeigt).
 
 ### Aussperrschutz (Anti-Lockout)
 
