@@ -788,7 +788,7 @@ fn verify_ml_dsa_jws(alg: &str, signing_input: &[u8], signature: &[u8], jwk: &Va
                 Ok(a) => a,
                 Err(_) => return false,
             };
-            let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(&pk_arr) else {
+            let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
                 return false;
             };
             pk.verify(signing_input, &sig_arr, &[])
@@ -806,7 +806,7 @@ fn verify_ml_dsa_jws(alg: &str, signing_input: &[u8], signature: &[u8], jwk: &Va
                 Ok(a) => a,
                 Err(_) => return false,
             };
-            let Ok(pk) = ml_dsa_87::PublicKey::try_from_bytes(&pk_arr) else {
+            let Ok(pk) = ml_dsa_87::PublicKey::try_from_bytes(pk_arr) else {
                 return false;
             };
             pk.verify(signing_input, &sig_arr, &[])
