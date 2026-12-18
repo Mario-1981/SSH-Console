@@ -1137,12 +1137,13 @@ async fn api_logout(
     jar: CookieJar,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let mut is_sso_session = false;
+    let policy = state.db.get_auth_policy();
+    let mut is_sso_session = policy.local_login_disabled;
     let mut id_token_hint: Option<String> = None;
 
     if let Some(tok) = extract_session_token(&jar, &headers) {
         if let Ok(Some(u)) = state.db.user_by_session(&tok) {
-            if u.auth_provider == "sso" {
+            if u.auth_provider == "sso" || state.db.user_has_sso_subject(&u.id) {
                 is_sso_session = true;
             }
         }
@@ -1153,7 +1154,6 @@ async fn api_logout(
         state.db.delete_session(&tok);
     }
 
-    let policy = state.db.get_auth_policy();
     let sso_logout = if is_sso_session && policy.sso_enabled && policy.is_sso_configured() {
         let post_logout_uri = get_sso_logout_callback_url(&headers);
         auth_extra::build_sso_logout_action(
@@ -1168,8 +1168,14 @@ async fn api_logout(
         None
     };
 
+    let removal_cookie = Cookie::build((SESSION_COOKIE, ""))
+        .path("/")
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .build();
+
     (
-        jar.remove(Cookie::from(SESSION_COOKIE)),
+        jar.remove(removal_cookie),
         Json(json!({ "ok": true, "ssoLogout": sso_logout })),
     )
 }

@@ -428,37 +428,40 @@ export async function buildSsoLogoutAction(params: {
   const endpoint = await resolveEndSessionEndpoint(params.logoutUrl, params.issuerUrl);
   if (!endpoint) return null;
 
-  const formParams: Record<string, string> = {};
-  if (params.idTokenHint && params.idTokenHint.trim()) {
-    formParams.id_token_hint = params.idTokenHint.trim();
-  }
-  if (params.clientId && params.clientId.trim()) {
-    formParams.client_id = params.clientId.trim();
-  }
-  if (params.postLogoutRedirectUri && params.postLogoutRedirectUri.trim()) {
-    formParams.post_logout_redirect_uri = params.postLogoutRedirectUri.trim();
-  }
+  // Always use top-level GET navigation for RP-Initiated Logout:
+  // browsers strip SameSite=Lax IdP session cookies on cross-site POST forms,
+  // which prevents providers like Pocket ID from recognizing and terminating
+  // the active browser session. Standard reverse proxies (Nginx/Caddy/Traefik)
+  // accept >= 8 KB GET URLs, which fits classical JWTs as well as ML-DSA-65 (~4.9 KB)
+  // and ML-DSA-87 (~6.6 KB) id_token_hint values.
+  const MAX_GET_ID_TOKEN_HINT_LEN = 7500;
 
-  // Large Post-Quantum ML-DSA-65 / ML-DSA-87 id_token_hint (~4.8-6.5 KB) can exceed
-  // reverse-proxy URI limits in GET queries; use standard OIDC RP-Initiated Logout POST form.
-  const usePost = Boolean(formParams.id_token_hint && formParams.id_token_hint.length > 2000);
+  const trimmedHint = (params.idTokenHint || '').trim();
+  const includeHint = trimmedHint.length > 0 && trimmedHint.length <= MAX_GET_ID_TOKEN_HINT_LEN;
+  const trimmedClientId = (params.clientId || '').trim();
+  const trimmedPostUri = (params.postLogoutRedirectUri || '').trim();
 
+  const queryParams: Record<string, string> = {};
   const getUrl = new URL(endpoint);
-  if (!usePost && formParams.id_token_hint) {
-    getUrl.searchParams.set('id_token_hint', formParams.id_token_hint);
+
+  if (includeHint) {
+    queryParams.id_token_hint = trimmedHint;
+    getUrl.searchParams.set('id_token_hint', trimmedHint);
   }
-  if (formParams.client_id) {
-    getUrl.searchParams.set('client_id', formParams.client_id);
+  if (trimmedClientId) {
+    queryParams.client_id = trimmedClientId;
+    getUrl.searchParams.set('client_id', trimmedClientId);
   }
-  if (formParams.post_logout_redirect_uri) {
-    getUrl.searchParams.set('post_logout_redirect_uri', formParams.post_logout_redirect_uri);
+  if (trimmedPostUri) {
+    queryParams.post_logout_redirect_uri = trimmedPostUri;
+    getUrl.searchParams.set('post_logout_redirect_uri', trimmedPostUri);
   }
 
   return {
     endpoint,
     url: getUrl.toString(),
-    method: usePost ? 'POST' : 'GET',
-    params: formParams,
+    method: 'GET',
+    params: queryParams,
   };
 }
 

@@ -89,7 +89,7 @@ Unterstützte ID-Token-Signaturalgorithmen: **`ML-DSA-65`**, **`ML-DSA-87`** (Po
 
 - **Aussperrschutz:** Die Option **Lokale Anmeldung abschalten (nur SSO erlauben)** lässt sich erst aktivieren, *nachdem* ein erfolgreicher SSO-Verbindungstest protokolliert wurde (`ssoTestedAt`). So können sich Administratoren nicht versehentlich durch eine fehlerhafte IdP-Konfiguration aussperren.
 - **Sofortige SSO-Weiterleitung:** Ist SSO aktiv und die lokale Anmeldung deaktiviert, leitet SSH Console Besucher beim Aufruf automatisch direkt zum SSO-Anmeldeprozess weiter. Nach einer bewussten Abmeldung (`?sso_logged_out=1`) oder bei einem SSO-Fehler (`?sso_error=...`) wird die automatische Weiterleitung einmalig pausiert, um Endlosschleifen zu verhindern.
-- **Abmeldung beim SSO-Anbieter (OIDC RP-Initiated Logout):** Beim Klick auf **Abmelden** beendet SSH Console die lokale Sitzung und leitet SSO-Benutzer automatisch zum `end_session_endpoint` des Anbieters (z. B. Pocket ID `/api/oidc/end-session`) weiter. Große Post-Quantum-ID-Tokens (`ML-DSA-65` / `ML-DSA-87`) werden dabei standardkonform per `POST`-Formular als `id_token_hint` übermittelt, sodass keine URL-Längenlimits von Reverse-Proxys überschritten werden.
+- **Abmeldung beim SSO-Anbieter (OIDC RP-Initiated Logout):** Beim Klick auf **Abmelden** beendet SSH Console die lokale Sitzung und leitet SSO-Benutzer direkt per Top-Level-`GET`-Weiterleitung zum `end_session_endpoint` des Anbieters (z. B. Pocket ID `/api/oidc/end-session`) weiter. Dadurch bleiben `SameSite=Lax`-Sitzungscookies des Identity Providers erhalten; `id_token_hint` (inkl. `ML-DSA-65`/`ML-DSA-87`), `client_id` und `post_logout_redirect_uri` werden direkt übergeben.
 
 ---
 

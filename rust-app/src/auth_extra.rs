@@ -730,11 +730,17 @@ pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, Stri
         );
     }
 
+    let userinfo_endpoint = if userinfo_ep.trim().is_empty() {
+        String::new()
+    } else {
+        validate_external_url(userinfo_ep)?
+    };
+
     Ok(OidcDiscoveryResult {
         issuer: issuer.to_string(),
         authorization_endpoint: validate_external_url(auth_ep)?,
         token_endpoint: validate_external_url(token_ep)?,
-        userinfo_endpoint: validate_external_url(userinfo_ep)?,
+        userinfo_endpoint,
         jwks_uri,
         end_session_endpoint,
         id_token_signing_algs,
@@ -803,16 +809,28 @@ pub async fn build_sso_logout_action(
         return None;
     }
 
+    // Always use top-level GET navigation for RP-Initiated Logout:
+    // browsers strip SameSite=Lax IdP session cookies on cross-site POST forms,
+    // which prevents providers like Pocket ID from recognizing and terminating
+    // the active browser session. Standard reverse proxies (Nginx/Caddy/Traefik)
+    // accept >= 8 KB GET URLs, which fits classical JWTs as well as ML-DSA-65 (~4.9 KB)
+    // and ML-DSA-87 (~6.6 KB) id_token_hint values.
+    const MAX_GET_ID_TOKEN_HINT_LEN: usize = 7500;
+
     let mut params = serde_json::Map::new();
-    let hint = id_token_hint
+    let mut query_parts: Vec<String> = Vec::new();
+
+    if let Some(h) = id_token_hint
         .map(|s| s.trim())
-        .filter(|s| !s.is_empty());
-    if let Some(h) = hint {
+        .filter(|s| !s.is_empty() && s.len() <= MAX_GET_ID_TOKEN_HINT_LEN)
+    {
         params.insert("id_token_hint".into(), Value::String(h.to_string()));
+        query_parts.push(format!("id_token_hint={}", url_encode(h)));
     }
     let cid = client_id.trim();
     if !cid.is_empty() {
         params.insert("client_id".into(), Value::String(cid.to_string()));
+        query_parts.push(format!("client_id={}", url_encode(cid)));
     }
     let post_uri = post_logout_redirect_uri.trim();
     if !post_uri.is_empty() {
@@ -820,22 +838,6 @@ pub async fn build_sso_logout_action(
             "post_logout_redirect_uri".into(),
             Value::String(post_uri.to_string()),
         );
-    }
-
-    // Large Post-Quantum ML-DSA-65 / ML-DSA-87 id_token_hint (~4.8-6.5 KB) can exceed
-    // reverse-proxy URI limits in GET queries; use standard OIDC RP-Initiated Logout POST form.
-    let use_post = hint.map(|h| h.len() > 2000).unwrap_or(false);
-
-    let mut query_parts: Vec<String> = Vec::new();
-    if !use_post {
-        if let Some(h) = hint {
-            query_parts.push(format!("id_token_hint={}", url_encode(h)));
-        }
-    }
-    if !cid.is_empty() {
-        query_parts.push(format!("client_id={}", url_encode(cid)));
-    }
-    if !post_uri.is_empty() {
         query_parts.push(format!("post_logout_redirect_uri={}", url_encode(post_uri)));
     }
 
@@ -849,7 +851,7 @@ pub async fn build_sso_logout_action(
     Some(SsoLogoutAction {
         endpoint,
         url: full_url,
-        method: if use_post { "POST".into() } else { "GET".into() },
+        method: "GET".into(),
         params,
     })
 }

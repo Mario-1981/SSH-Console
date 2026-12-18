@@ -89,7 +89,7 @@ Supported ID-token signing algorithms: **`ML-DSA-65`**, **`ML-DSA-87`** (Post-Qu
 
 - **Anti-Lockout:** You can only enable **Disable local login (SSO only)** *after* a successful live SSO test has been recorded (`ssoTestedAt`), preventing accidental lockouts due to a misconfigured IdP.
 - **Instant SSO Redirect:** When SSO is enabled and local login is disabled, SSH Console automatically redirects visitors straight to the SSO sign-in flow. After an intentional sign-out (`?sso_logged_out=1`) or an SSO error (`?sso_error=...`), automatic redirection pauses once to prevent redirect loops.
-- **IdP Single Sign-Out (OIDC RP-Initiated Logout):** Clicking **Sign out** clears the local session and automatically forwards SSO users to the provider's `end_session_endpoint` (e.g. Pocket ID `/api/oidc/end-session`). Large Post-Quantum ID tokens (`ML-DSA-65` / `ML-DSA-87`) are submitted via a standards-compliant `POST` form as `id_token_hint` so reverse-proxy URL length limits are never exceeded.
+- **IdP Single Sign-Out (OIDC RP-Initiated Logout):** Clicking **Sign out** clears the local session and navigates SSO users directly via top-level `GET` to the provider's `end_session_endpoint` (e.g. Pocket ID `/api/oidc/end-session`). Using top-level `GET` preserves the IdP's `SameSite=Lax` session cookie while passing `id_token_hint` (including `ML-DSA-65`/`ML-DSA-87`), `client_id`, and `post_logout_redirect_uri`.
 
 ---
 

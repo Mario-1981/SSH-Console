@@ -123,6 +123,9 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
   const [suppressAutoSso, setSuppressAutoSso] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
+  const [ssoLogoutUrl, setSsoLogoutUrl] = useState<string | null>(null);
+  const loggingOutRef = useRef(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [shellMounted, setShellMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -276,6 +279,7 @@ export default function App() {
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      if (loggingOutRef.current) return;
       setUser(null);
       setShellMounted(false);
     });
@@ -453,12 +457,38 @@ export default function App() {
   }
 
   async function handleLogout() {
+    if (loggingOutRef.current) return;
+    loggingOutRef.current = true;
+    setLoggingOut(true);
+    setSuppressAutoSso(true);
+    setSsoLogoutUrl(null);
+
     let ssoLogoutAction: SsoLogoutAction | null = null;
     try {
       const res = await api.logout();
       ssoLogoutAction = res?.ssoLogout ?? null;
     } catch {
       // still clear local state even if logout request fails
+    }
+
+    if (ssoLogoutAction) {
+      let safeFallback: string | null = null;
+      try {
+        const parsed = new URL(ssoLogoutAction.url);
+        if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          safeFallback = ssoLogoutAction.url;
+        }
+      } catch {
+        safeFallback = null;
+      }
+      if (safeFallback) {
+        setSsoLogoutUrl(safeFallback);
+      }
+      if (executeSsoLogout(ssoLogoutAction)) {
+        // Keep the signing-out overlay mounted so LoginView never mounts and
+        // never races with the top-level navigation to the SSO end_session_endpoint.
+        return;
+      }
     }
 
     setUser(null);
@@ -479,13 +509,38 @@ export default function App() {
     setToastJob(null);
     prevJobStatusRef.current.clear();
 
-    if (ssoLogoutAction && executeSsoLogout(ssoLogoutAction)) {
-      return;
-    }
-
     setSuppressAutoSso(true);
     setRestoreNotice(
       tr('Sie wurden erfolgreich abgemeldet.', 'You have been signed out.')
+    );
+    loggingOutRef.current = false;
+    setLoggingOut(false);
+  }
+
+  if (loggingOut) {
+    return (
+      <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 flex items-center justify-center p-4">
+        <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 text-center shadow-sm space-y-3">
+          <p className="text-sm font-medium text-slate-800 dark:text-slate-100">
+            {ssoLogoutUrl
+              ? tr(
+                  `Abmeldung bei ${settings.ssoProviderName || 'SSO'} läuft...`,
+                  `Signing out from ${settings.ssoProviderName || 'SSO'}...`
+                )
+              : tr('Abmeldung läuft...', 'Signing out...')}
+          </p>
+          {ssoLogoutUrl && (
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              <a
+                href={ssoLogoutUrl}
+                className="underline hover:text-slate-700 dark:hover:text-slate-200"
+              >
+                {tr('Falls keine Weiterleitung erfolgt, hier klicken', 'If you are not redirected, click here')}
+              </a>
+            </p>
+          )}
+        </div>
+      </div>
     );
   }
 

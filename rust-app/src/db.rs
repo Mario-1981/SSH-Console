@@ -4036,6 +4036,20 @@ impl Database {
         }
     }
 
+    pub fn user_has_sso_subject(&self, user_id: &str) -> bool {
+        let Ok(conn) = self.conn.lock() else {
+            return false;
+        };
+        conn.query_row(
+            "SELECT COALESCE(sso_subject, '') FROM users WHERE id = ?1",
+            params![user_id],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false)
+    }
+
     pub fn find_or_create_sso_user(
         &self,
         sub: &str,

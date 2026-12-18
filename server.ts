@@ -1170,7 +1170,12 @@ async function startServer() {
 
     const settings = store.getSettings();
     const shouldSsoLogout =
-      Boolean(ssoHint?.isSso || currentUser?.authProvider === 'sso' || currentUser?.ssoSubject) &&
+      Boolean(
+        ssoHint?.isSso ||
+          settings.localLoginDisabled ||
+          currentUser?.authProvider === 'sso' ||
+          currentUser?.ssoSubject
+      ) &&
       settings.ssoEnabled &&
       store.isSsoConfigured();
 
