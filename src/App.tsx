@@ -54,11 +54,44 @@ import type {
   ExecutionLog,
   ShareableUser,
   SshCommand,
+  SsoLogoutAction,
   User,
   UserCertificate,
   UserGroup,
   UserServer,
 } from './types';
+
+function executeSsoLogout(action: SsoLogoutAction): boolean {
+  const target = action.method === 'POST' ? action.endpoint : action.url;
+  try {
+    const parsed = new URL(target);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+      return false;
+    }
+  } catch {
+    return false;
+  }
+
+  if (action.method === 'POST') {
+    const form = document.createElement('form');
+    form.method = 'POST';
+    form.action = action.endpoint;
+    form.style.display = 'none';
+    for (const [k, v] of Object.entries(action.params || {})) {
+      const input = document.createElement('input');
+      input.type = 'hidden';
+      input.name = k;
+      input.value = v;
+      form.appendChild(input);
+    }
+    document.body.appendChild(form);
+    form.submit();
+    return true;
+  }
+
+  window.location.assign(action.url);
+  return true;
+}
 
 export default function App() {
   const { tr } = useI18n();
@@ -89,6 +122,7 @@ export default function App() {
   });
   const [user, setUser] = useState<User | null>(null);
   const [restoreNotice, setRestoreNotice] = useState<string | null>(null);
+  const [suppressAutoSso, setSuppressAutoSso] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>('dashboard');
   const [shellMounted, setShellMounted] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -399,6 +433,7 @@ export default function App() {
 
   async function handleLogin(loggedInUser: User) {
     setRestoreNotice(null);
+    setSuppressAutoSso(false);
     setUser(loggedInUser);
     if (loggedInUser.mustSetupTwoFactor || loggedInUser.mustSetupPasskey) {
       setActiveTab('account');
@@ -418,7 +453,14 @@ export default function App() {
   }
 
   async function handleLogout() {
-    await api.logout();
+    let ssoLogoutAction: SsoLogoutAction | null = null;
+    try {
+      const res = await api.logout();
+      ssoLogoutAction = res?.ssoLogout ?? null;
+    } catch {
+      // still clear local state even if logout request fails
+    }
+
     setUser(null);
     setShellMounted(false);
     setCommands([]);
@@ -436,6 +478,15 @@ export default function App() {
     setSelectedExternalJob(null);
     setToastJob(null);
     prevJobStatusRef.current.clear();
+
+    if (ssoLogoutAction && executeSsoLogout(ssoLogoutAction)) {
+      return;
+    }
+
+    setSuppressAutoSso(true);
+    setRestoreNotice(
+      tr('Sie wurden erfolgreich abgemeldet.', 'You have been signed out.')
+    );
   }
 
   if (loading) {
@@ -460,7 +511,12 @@ export default function App() {
   if (!user) {
     return (
       <>
-        <LoginView settings={settings} onLogin={handleLogin} initialNotice={restoreNotice} />
+        <LoginView
+          settings={settings}
+          onLogin={handleLogin}
+          initialNotice={restoreNotice}
+          suppressAutoSso={suppressAutoSso}
+        />
         <OfflineIndicator />
       </>
     );

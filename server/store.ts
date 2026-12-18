@@ -644,6 +644,7 @@ export interface AppSettings {
   ssoTokenUrl: string;
   ssoUserinfoUrl: string;
   ssoJwksUrl: string;
+  ssoLogoutUrl: string;
   ssoClientId: string;
   ssoClientSecretEncrypted: EncryptedBlob | null;
   ssoScopes: string;
@@ -764,6 +765,7 @@ function emptyDb(): DatabaseSchema {
       ssoTokenUrl: '',
       ssoUserinfoUrl: '',
       ssoJwksUrl: '',
+      ssoLogoutUrl: '',
       ssoClientId: '',
       ssoClientSecretEncrypted: null,
       ssoScopes: 'openid profile email',
@@ -1096,6 +1098,8 @@ class Store {
           typeof parsed.settings?.ssoUserinfoUrl === 'string' ? parsed.settings.ssoUserinfoUrl : '',
         ssoJwksUrl:
           typeof parsed.settings?.ssoJwksUrl === 'string' ? parsed.settings.ssoJwksUrl : '',
+        ssoLogoutUrl:
+          typeof parsed.settings?.ssoLogoutUrl === 'string' ? parsed.settings.ssoLogoutUrl : '',
         ssoClientId: typeof parsed.settings?.ssoClientId === 'string' ? parsed.settings.ssoClientId : '',
         ssoClientSecretEncrypted: parsed.settings?.ssoClientSecretEncrypted ?? null,
         ssoScopes:
@@ -1336,6 +1340,7 @@ class Store {
     ssoTokenUrl?: string;
     ssoUserinfoUrl?: string;
     ssoJwksUrl?: string;
+    ssoLogoutUrl?: string;
     ssoClientId?: string;
     ssoClientSecret?: string;
     clearSsoClientSecret?: boolean;
@@ -1380,6 +1385,9 @@ class Store {
       const next = patch.ssoJwksUrl.trim();
       if (next !== s.ssoJwksUrl) ssoConfigChanged = true;
       s.ssoJwksUrl = next;
+    }
+    if (patch.ssoLogoutUrl !== undefined) {
+      s.ssoLogoutUrl = patch.ssoLogoutUrl.trim();
     }
     if (patch.ssoClientId !== undefined) {
       const next = patch.ssoClientId.trim();

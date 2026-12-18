@@ -79,15 +79,17 @@ Supported ID-token signing algorithms: **`ML-DSA-65`**, **`ML-DSA-87`** (Post-Qu
 ### Setup Steps
 
 1. Set **Public URL** to your external HTTPS address (e.g. `https://ssh.example.net`).
-2. Copy the displayed **Callback URL** (`https://ssh.example.net/api/auth/sso/callback`) and register it as an allowed Redirect URI in your Identity Provider.
-3. Enter the **Issuer URL** (e.g. `https://id.example.net` for Pocket ID or `https://idp.example.net/realms/infra`) and click **Auto-Discover Endpoints** to populate the Authorization, Token, UserInfo, and **JWKS URL** along with advertised Post-Quantum algorithms.
+2. Copy the displayed **Callback URL** (`https://ssh.example.net/api/auth/sso/callback`) and register it as an allowed Redirect URI in your Identity Provider. For **Single Sign-Out (IdP logout)**, also register the displayed **Logout Callback URL** (`https://ssh.example.net/api/auth/sso/logout-callback`) in your IdP (e.g. under **Logout Callback URLs** in Pocket ID).
+3. Enter the **Issuer URL** (e.g. `https://id.example.net` for Pocket ID or `https://idp.example.net/realms/infra`) and click **Auto-Discover Endpoints** to populate the Authorization, Token, UserInfo, **JWKS URL**, and **Logout URL (`end_session_endpoint`)** along with advertised Post-Quantum algorithms.
 4. Enter **Client ID**, **Client Secret** (encrypted at rest via AES-256-GCM), **Provider Display Name**, and **Scopes** (default: `openid profile email`).
 5. Optional: Enable **Auto-create users on first SSO login** (newly created accounts always receive the standard user group, never `admin`).
 6. Save settings and click **Test SSO Connection Now** to verify a real sign-in handshake including cryptographic signature verification (the verified algorithm, such as `ML-DSA-65 (Post-Quantum)`, is shown in the status panel).
 
-### Anti-Lockout Protection
+### Automatic Redirect, Single Sign-Out & Anti-Lockout Protection
 
-You can only enable **Disable local username/password login** *after* a successful live SSO test has been recorded (`ssoTestedAt`). This guarantees administrators cannot accidentally lock themselves out due to a misconfigured IdP.
+- **Anti-Lockout:** You can only enable **Disable local login (SSO only)** *after* a successful live SSO test has been recorded (`ssoTestedAt`), preventing accidental lockouts due to a misconfigured IdP.
+- **Instant SSO Redirect:** When SSO is enabled and local login is disabled, SSH Console automatically redirects visitors straight to the SSO sign-in flow. After an intentional sign-out (`?sso_logged_out=1`) or an SSO error (`?sso_error=...`), automatic redirection pauses once to prevent redirect loops.
+- **IdP Single Sign-Out (OIDC RP-Initiated Logout):** Clicking **Sign out** clears the local session and automatically forwards SSO users to the provider's `end_session_endpoint` (e.g. Pocket ID `/api/oidc/end-session`). Large Post-Quantum ID tokens (`ML-DSA-65` / `ML-DSA-87`) are submitted via a standards-compliant `POST` form as `id_token_hint` so reverse-proxy URL length limits are never exceeded.
 
 ---
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { startAuthentication } from '@simplewebauthn/browser';
 import type { PublicKeyCredentialRequestOptionsJSON } from '@simplewebauthn/browser';
 import {
@@ -6,6 +6,7 @@ import {
   Fingerprint,
   Globe,
   KeyRound,
+  Loader2,
   Lock,
   Smartphone,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ interface LoginViewProps {
   settings: AppSettings;
   onLogin: (user: User) => void;
   initialNotice?: string | null;
+  suppressAutoSso?: boolean;
 }
 
 interface TwoFactorChallengeState {
@@ -30,20 +32,109 @@ interface TwoFactorChallengeState {
   webauthnOptions: Record<string, unknown> | null;
 }
 
-export function LoginView({ settings, onLogin, initialNotice = null }: LoginViewProps) {
+function isSafeHttpUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.protocol === 'https:' || parsed.protocol === 'http:';
+  } catch {
+    return false;
+  }
+}
+
+export function LoginView({
+  settings,
+  onLogin,
+  initialNotice = null,
+  suppressAutoSso = false,
+}: LoginViewProps) {
   const { tr } = useI18n();
+  const initialQuery = (() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const ssoLoggedOut = params.get('sso_logged_out') === '1';
+      const ssoErrorRaw = params.get('sso_error');
+      const ssoError = ssoErrorRaw ? ssoErrorRaw.slice(0, 300) : null;
+      const noRedirect = params.get('no_sso_redirect') === '1';
+      return { ssoLoggedOut, ssoError, noRedirect };
+    } catch {
+      return { ssoLoggedOut: false, ssoError: null, noRedirect: false };
+    }
+  })();
+
   const [username, setUsername] = useState('');
   const [password, setPassword] = useState('');
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(initialNotice);
+  const [error, setError] = useState<string | null>(initialQuery.ssoError);
+  const [notice, setNotice] = useState<string | null>(
+    initialNotice ||
+      (initialQuery.ssoLoggedOut
+        ? tr(
+            'Sie wurden erfolgreich von SSH Console und Ihrem SSO-Anbieter abgemeldet.',
+            'You have been signed out from SSH Console and your SSO provider.'
+          )
+        : null)
+  );
   const [submitting, setSubmitting] = useState(false);
   const [ssoBusy, setSsoBusy] = useState(false);
+  const [autoRedirecting, setAutoRedirecting] = useState(false);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const autoRedirectStartedRef = useRef(false);
 
   // Step 2: 2FA Verification State
   const [twoFactor, setTwoFactor] = useState<TwoFactorChallengeState | null>(null);
   const [twoFactorTab, setTwoFactorTab] = useState<'totp' | 'recovery' | 'security-key'>('totp');
   const [twoFactorCode, setTwoFactorCode] = useState('');
+
+  const ssoAvailable = Boolean(settings.ssoEnabled && settings.ssoConfigured);
+  const localEnabled = !settings.localLoginDisabled;
+  const passkeyAvailable = localEnabled && settings.passkeyEnabled;
+  const shouldAutoRedirect =
+    ssoAvailable &&
+    !localEnabled &&
+    !suppressAutoSso &&
+    !initialNotice &&
+    !initialQuery.ssoLoggedOut &&
+    !initialQuery.ssoError &&
+    !initialQuery.noRedirect;
+
+  useEffect(() => {
+    if (initialQuery.ssoLoggedOut || initialQuery.ssoError) {
+      try {
+        const url = new URL(window.location.href);
+        url.searchParams.delete('sso_logged_out');
+        url.searchParams.delete('sso_error');
+        const cleaned = `${url.pathname}${url.search}${url.hash}` || '/';
+        window.history.replaceState({}, '', cleaned);
+      } catch {
+        // ignore history errors
+      }
+    }
+  }, [initialQuery.ssoLoggedOut, initialQuery.ssoError]);
+
+  useEffect(() => {
+    if (!shouldAutoRedirect || autoRedirectStartedRef.current) return;
+    autoRedirectStartedRef.current = true;
+    setAutoRedirecting(true);
+    setSsoBusy(true);
+    setError(null);
+
+    void api
+      .getSsoUrl('login')
+      .then(({ url }) => {
+        if (!isSafeHttpUrl(url)) {
+          throw new Error(tr('Ungültige SSO-Weiterleitungs-URL.', 'Invalid SSO redirect URL.'));
+        }
+        window.location.assign(url);
+      })
+      .catch((err) => {
+        setAutoRedirecting(false);
+        setSsoBusy(false);
+        setError(
+          err instanceof Error
+            ? err.message
+            : tr('Automatische SSO-Weiterleitung fehlgeschlagen.', 'Automatic SSO redirect failed.')
+        );
+      });
+  }, [shouldAutoRedirect, tr]);
 
   useEffect(() => {
     function handleMessage(event: MessageEvent) {
@@ -183,34 +274,42 @@ export function LoginView({ settings, onLogin, initialNotice = null }: LoginView
 
   async function handleSsoLogin() {
     setError(null);
+    setNotice(null);
     setSsoBusy(true);
     try {
       const { url } = await api.getSsoUrl('login');
+      if (!isSafeHttpUrl(url)) {
+        throw new Error(tr('Ungültige SSO-Weiterleitungs-URL.', 'Invalid SSO redirect URL.'));
+      }
+      const isTopLevel = (() => {
+        try {
+          return window.self === window.top;
+        } catch {
+          return false;
+        }
+      })();
+      if (!localEnabled || isTopLevel) {
+        setAutoRedirecting(true);
+        window.location.assign(url);
+        return;
+      }
       const popup = window.open(
         url,
         'ssh_console_sso_login',
         'width=560,height=700,noopener=no,noreferrer=no'
       );
       if (!popup) {
-        setSsoBusy(false);
-        setError(
-          tr(
-            'Popup-Fenster wurde blockiert. Bitte erlauben Sie Popups für diese Seite.',
-            'Popup window was blocked. Please allow popups for this site.'
-          )
-        );
+        setAutoRedirecting(true);
+        window.location.assign(url);
       }
     } catch (err) {
+      setAutoRedirecting(false);
       setSsoBusy(false);
       setError(
         err instanceof Error ? err.message : tr('SSO konnte nicht gestartet werden.', 'Could not start SSO.')
       );
     }
   }
-
-  const ssoAvailable = Boolean(settings.ssoEnabled && settings.ssoConfigured);
-  const localEnabled = !settings.localLoginDisabled;
-  const passkeyAvailable = localEnabled && settings.passkeyEnabled;
 
   return (
     <div className="min-h-dvh bg-slate-50 dark:bg-slate-950 flex flex-col pb-safe">
@@ -375,6 +474,38 @@ export function LoginView({ settings, onLogin, initialNotice = null }: LoginView
                   </button>
                 </form>
               )}
+            </div>
+          ) : autoRedirecting ? (
+            /* Automatic full-page redirect to SSO Provider */
+            <div className="py-4 text-center space-y-4">
+              <div className="inline-flex items-center justify-center w-11 h-11 rounded-full bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 mx-auto">
+                <Loader2 className="w-5 h-5 animate-spin" />
+              </div>
+              <div>
+                <h1 className="font-display text-xl font-bold tracking-tight text-slate-900 dark:text-slate-100">
+                  {tr(
+                    `Weiterleitung zu ${settings.ssoProviderName || 'SSO'}...`,
+                    `Redirecting to ${settings.ssoProviderName || 'SSO'}...`
+                  )}
+                </h1>
+                <p className="text-sm text-slate-600 dark:text-slate-400 mt-1.5">
+                  {tr(
+                    'Die lokale Anmeldung ist deaktiviert. Sie werden automatisch zum SSO-Anmeldeprozess weitergeleitet.',
+                    'Local login is disabled. You are being redirected to the SSO sign-in flow automatically.'
+                  )}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={handleSsoLogin}
+                className="w-full inline-flex items-center justify-center gap-2 py-2.5 px-4 text-sm font-medium text-white bg-slate-900 hover:bg-slate-800 dark:bg-slate-700 dark:hover:bg-slate-600 rounded-md transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <Globe className="w-4 h-4" />
+                {tr(
+                  `Jetzt mit ${settings.ssoProviderName || 'SSO'} anmelden`,
+                  `Sign in with ${settings.ssoProviderName || 'SSO'} now`
+                )}
+              </button>
             </div>
           ) : (
             /* Step 1: Primary Login */

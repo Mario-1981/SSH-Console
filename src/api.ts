@@ -28,6 +28,7 @@ import type {
   ServerPostQuantumKex,
   ShareableUser,
   SshCommand,
+  SsoLogoutAction,
   User,
   UserApiKey,
   UserCertificate,
@@ -207,7 +208,7 @@ export const api = {
 
   logout: async () => {
     try {
-      return await request<{ ok: boolean }>('/api/auth/logout', {
+      return await request<{ ok: boolean; ssoLogout?: SsoLogoutAction | null }>('/api/auth/logout', {
         method: 'POST',
       });
     } finally {
@@ -370,6 +371,7 @@ export const api = {
     ssoTokenUrl?: string;
     ssoUserinfoUrl?: string;
     ssoJwksUrl?: string;
+    ssoLogoutUrl?: string;
     ssoClientId?: string;
     ssoClientSecret?: string;
     clearSsoClientSecret?: boolean;
@@ -400,6 +402,7 @@ export const api = {
         tokenEndpoint: string;
         userinfoEndpoint: string;
         jwksUri?: string;
+        endSessionEndpoint?: string;
         idTokenSigningAlgs?: string[];
       };
     }>('/api/admin/auth/sso/discover', {

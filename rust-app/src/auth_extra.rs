@@ -293,9 +293,16 @@ pub struct WebAuthnChallengeEntry {
     pub expires_at: i64,
 }
 
+#[derive(Debug, Clone)]
+pub struct SsoSessionHintEntry {
+    pub id_token: Option<String>,
+    pub expires_at: i64,
+}
+
 #[derive(Default)]
 pub struct AuthChallengeStore {
     sso_states: Mutex<HashMap<String, SsoStateEntry>>,
+    sso_session_hints: Mutex<HashMap<String, SsoSessionHintEntry>>,
     two_factor_tickets: Mutex<HashMap<String, TwoFactorTicketEntry>>,
     pending_totp: Mutex<HashMap<String, PendingTotpEntry>>,
     webauthn: Mutex<HashMap<String, WebAuthnChallengeEntry>>,
@@ -349,6 +356,48 @@ impl AuthChallengeStore {
         let mut guard = self.sso_states.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| v.expires_at > now);
         guard.remove(state).filter(|v| v.expires_at > now)
+    }
+
+    pub fn store_sso_session_hint(&self, session_token: &str, id_token: Option<&str>) {
+        if session_token.is_empty() {
+            return;
+        }
+        let now = Utc::now().timestamp();
+        let mut guard = self
+            .sso_session_hints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        if guard.len() >= 5000 {
+            if let Some(first_key) = guard.keys().next().cloned() {
+                guard.remove(&first_key);
+            }
+        }
+        guard.insert(
+            session_token.to_string(),
+            SsoSessionHintEntry {
+                id_token: id_token
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                expires_at: (Utc::now() + Duration::hours(24)).timestamp(),
+            },
+        );
+    }
+
+    pub fn consume_sso_session_hint(&self, session_token: &str) -> Option<Option<String>> {
+        if session_token.is_empty() {
+            return None;
+        }
+        let now = Utc::now().timestamp();
+        let mut guard = self
+            .sso_session_hints
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        guard
+            .remove(session_token)
+            .filter(|v| v.expires_at > now)
+            .map(|v| v.id_token)
     }
 
     pub fn create_2fa_ticket(&self, user_id: &str, webauthn_challenge: Option<String>) -> String {
@@ -489,7 +538,17 @@ pub struct OidcDiscoveryResult {
     pub token_endpoint: String,
     pub userinfo_endpoint: String,
     pub jwks_uri: String,
+    pub end_session_endpoint: String,
     pub id_token_signing_algs: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SsoLogoutAction {
+    pub endpoint: String,
+    pub url: String,
+    pub method: String, // "GET" | "POST"
+    pub params: serde_json::Map<String, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +557,7 @@ pub struct SsoProfile {
     pub username: String,
     pub display_name: String,
     pub email: String,
+    pub id_token: Option<String>,
     pub id_token_alg: Option<String>,
     pub id_token_post_quantum: bool,
 }
@@ -593,8 +653,8 @@ fn jwks_cache() -> &'static Mutex<HashMap<String, (Vec<Value>, i64)>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn discovery_jwks_cache() -> &'static Mutex<HashMap<String, (String, i64)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (String, i64)>>> = OnceLock::new();
+fn discovery_meta_cache() -> &'static Mutex<HashMap<String, (String, String, i64)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (String, String, i64)>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -631,6 +691,15 @@ pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, Stri
     } else {
         validate_external_url(jwks_raw)?
     };
+    let end_session_raw = doc
+        .get("end_session_endpoint")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let end_session_endpoint = if end_session_raw.trim().is_empty() {
+        String::new()
+    } else {
+        validate_external_url(end_session_raw)?
+    };
     let id_token_signing_algs: Vec<String> = doc
         .get("id_token_signing_alg_values_supported")
         .and_then(|v| v.as_array())
@@ -646,14 +715,18 @@ pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, Stri
         .and_then(|v| v.as_str())
         .unwrap_or(trimmed);
 
-    if !jwks_uri.is_empty() {
+    {
         let exp = (Utc::now() + Duration::minutes(10)).timestamp();
-        let mut guard = discovery_jwks_cache()
+        let mut guard = discovery_meta_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         guard.insert(
             issuer.trim_end_matches('/').to_string(),
-            (jwks_uri.clone(), exp),
+            (jwks_uri.clone(), end_session_endpoint.clone(), exp),
+        );
+        guard.insert(
+            trimmed.to_string(),
+            (jwks_uri.clone(), end_session_endpoint.clone(), exp),
         );
     }
 
@@ -663,6 +736,7 @@ pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, Stri
         token_endpoint: validate_external_url(token_ep)?,
         userinfo_endpoint: validate_external_url(userinfo_ep)?,
         jwks_uri,
+        end_session_endpoint,
         id_token_signing_algs,
     })
 }
@@ -678,24 +752,106 @@ async fn resolve_jwks_uri(jwks_url: &str, issuer_url: &str) -> Result<String, St
     }
     let now = Utc::now().timestamp();
     {
-        let guard = discovery_jwks_cache()
+        let guard = discovery_meta_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some((uri, exp)) = guard.get(issuer) {
-            if *exp > now {
+        if let Some((uri, _, exp)) = guard.get(issuer) {
+            if *exp > now && !uri.is_empty() {
                 return Ok(uri.clone());
             }
         }
     }
     let discovered = discover_oidc(issuer).await?;
-    if !discovered.jwks_uri.is_empty() {
-        let exp = (Utc::now() + Duration::minutes(10)).timestamp();
-        let mut guard = discovery_jwks_cache()
+    Ok(discovered.jwks_uri)
+}
+
+pub async fn resolve_end_session_endpoint(logout_url: &str, issuer_url: &str) -> String {
+    let direct = logout_url.trim();
+    if !direct.is_empty() {
+        return validate_external_url(direct).unwrap_or_default();
+    }
+    let issuer = issuer_url.trim().trim_end_matches('/');
+    if issuer.is_empty() {
+        return String::new();
+    }
+    let now = Utc::now().timestamp();
+    {
+        let guard = discovery_meta_cache()
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        guard.insert(issuer.to_string(), (discovered.jwks_uri.clone(), exp));
+        if let Some((_, end_ep, exp)) = guard.get(issuer) {
+            if *exp > now {
+                return end_ep.clone();
+            }
+        }
     }
-    Ok(discovered.jwks_uri)
+    match discover_oidc(issuer).await {
+        Ok(discovered) => discovered.end_session_endpoint,
+        Err(_) => String::new(),
+    }
+}
+
+pub async fn build_sso_logout_action(
+    logout_url: &str,
+    issuer_url: &str,
+    client_id: &str,
+    post_logout_redirect_uri: &str,
+    id_token_hint: Option<&str>,
+) -> Option<SsoLogoutAction> {
+    let endpoint = resolve_end_session_endpoint(logout_url, issuer_url).await;
+    if endpoint.is_empty() {
+        return None;
+    }
+
+    let mut params = serde_json::Map::new();
+    let hint = id_token_hint
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty());
+    if let Some(h) = hint {
+        params.insert("id_token_hint".into(), Value::String(h.to_string()));
+    }
+    let cid = client_id.trim();
+    if !cid.is_empty() {
+        params.insert("client_id".into(), Value::String(cid.to_string()));
+    }
+    let post_uri = post_logout_redirect_uri.trim();
+    if !post_uri.is_empty() {
+        params.insert(
+            "post_logout_redirect_uri".into(),
+            Value::String(post_uri.to_string()),
+        );
+    }
+
+    // Large Post-Quantum ML-DSA-65 / ML-DSA-87 id_token_hint (~4.8-6.5 KB) can exceed
+    // reverse-proxy URI limits in GET queries; use standard OIDC RP-Initiated Logout POST form.
+    let use_post = hint.map(|h| h.len() > 2000).unwrap_or(false);
+
+    let mut query_parts: Vec<String> = Vec::new();
+    if !use_post {
+        if let Some(h) = hint {
+            query_parts.push(format!("id_token_hint={}", url_encode(h)));
+        }
+    }
+    if !cid.is_empty() {
+        query_parts.push(format!("client_id={}", url_encode(cid)));
+    }
+    if !post_uri.is_empty() {
+        query_parts.push(format!("post_logout_redirect_uri={}", url_encode(post_uri)));
+    }
+
+    let full_url = if query_parts.is_empty() {
+        endpoint.clone()
+    } else {
+        let sep = if endpoint.contains('?') { '&' } else { '?' };
+        format!("{endpoint}{sep}{}", query_parts.join("&"))
+    };
+
+    Some(SsoLogoutAction {
+        endpoint,
+        url: full_url,
+        method: if use_post { "POST".into() } else { "GET".into() },
+        params,
+    })
 }
 
 async fn fetch_jwks_keys(jwks_uri: &str, force_refresh: bool) -> Result<Vec<Value>, String> {
@@ -1379,6 +1535,12 @@ pub async fn exchange_sso_code_for_profile(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| username.clone());
 
+    let raw_id_token = token_json
+        .get("id_token")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
     let id_token_post_quantum = verified_alg
         .as_deref()
         .map(is_post_quantum_oidc_alg)
@@ -1389,6 +1551,7 @@ pub async fn exchange_sso_code_for_profile(
         username,
         display_name: display_name.chars().take(64).collect(),
         email,
+        id_token: raw_id_token,
         id_token_alg: verified_alg,
         id_token_post_quantum,
     })

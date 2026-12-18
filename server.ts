@@ -67,7 +67,9 @@ import {
   verifyTotpCode,
 } from './server/totp.ts';
 import {
+  buildSsoLogoutAction,
   consumePendingTotpSetup,
+  consumeSsoSessionHint,
   consumeSsoState,
   consumeTwoFactorTicket,
   consumeWebAuthnChallenge,
@@ -78,9 +80,11 @@ import {
   discoverOidcConfiguration,
   exchangeSsoCodeForProfile,
   getSsoCallbackUrl,
+  getSsoLogoutCallbackUrl,
   getWebAuthnContext,
   peekTwoFactorTicket,
   storePendingTotpSetup,
+  storeSsoSessionHint,
   storeWebAuthnChallenge,
   SUPPORTED_OIDC_SIGNING_ALGS,
   validateExternalEndpointUrl,
@@ -271,6 +275,7 @@ function serializeAdminAuthSettings(req: Request) {
     ssoTokenUrl: s.ssoTokenUrl,
     ssoUserinfoUrl: s.ssoUserinfoUrl,
     ssoJwksUrl: s.ssoJwksUrl || '',
+    ssoLogoutUrl: s.ssoLogoutUrl || '',
     ssoClientId: s.ssoClientId,
     ssoHasClientSecret: Boolean(s.ssoClientSecretEncrypted),
     ssoScopes: s.ssoScopes || 'openid profile email',
@@ -293,6 +298,7 @@ function serializeAdminAuthSettings(req: Request) {
     },
     publicUrl: s.publicUrl || '',
     callbackUrl: getSsoCallbackUrl(req),
+    logoutCallbackUrl: getSsoLogoutCallbackUrl(req),
   };
 }
 
@@ -380,7 +386,14 @@ function renderSsoCallbackPage(payload: Record<string, unknown>, title: string, 
           return;
         }
       } catch (e) {}
-      setTimeout(function () { window.location.replace('/'); }, 900);
+      if (data && data.type === 'SSO_ERROR') {
+        var errMsg = typeof data.error === 'string' && data.error ? data.error : 'SSO-Anmeldung fehlgeschlagen.';
+        setTimeout(function () {
+          window.location.replace('/?sso_error=' + encodeURIComponent(errMsg.slice(0, 300)));
+        }, 250);
+        return;
+      }
+      window.location.replace('/');
     })();
   </script>
 </body>
@@ -1108,6 +1121,7 @@ async function startServer() {
       }
       const { user, created } = store.findOrCreateSsoUser(profile);
       const session = store.createSession(user.id);
+      storeSsoSessionHint(session.token, profile.idToken);
       setSessionCookie(req, res, session.token);
       res
         .status(200)
@@ -1120,7 +1134,7 @@ async function startServer() {
               created,
             },
             'SSO-Anmeldung erfolgreich',
-            `Angemeldet als ${user.displayName}. Dieses Fenster schließt sich automatisch.`
+            `Angemeldet als ${user.displayName}. Sie werden weitergeleitet...`
           )
         );
     } catch (err) {
@@ -1141,11 +1155,37 @@ async function startServer() {
   app.get('/api/auth/sso/callback', handleSsoCallback);
   app.get('/api/auth/sso/callback/', handleSsoCallback);
 
-  app.post('/api/auth/logout', (req: AuthedRequest, res: Response) => {
+  const handleSsoLogoutCallback = (_req: Request, res: Response) => {
+    res.redirect(302, '/?sso_logged_out=1');
+  };
+  app.get('/api/auth/sso/logout-callback', handleSsoLogoutCallback);
+  app.get('/api/auth/sso/logout-callback/', handleSsoLogoutCallback);
+
+  app.post('/api/auth/logout', async (req: AuthedRequest, res: Response) => {
     const token = extractSessionToken(req);
+    const currentUser = token ? store.getUserBySessionToken(token) : null;
+    const ssoHint = consumeSsoSessionHint(token);
     store.deleteSession(token);
     clearSessionCookie(req, res);
-    res.json({ ok: true });
+
+    const settings = store.getSettings();
+    const shouldSsoLogout =
+      Boolean(ssoHint?.isSso || currentUser?.authProvider === 'sso' || currentUser?.ssoSubject) &&
+      settings.ssoEnabled &&
+      store.isSsoConfigured();
+
+    let ssoLogout = null;
+    if (shouldSsoLogout) {
+      ssoLogout = await buildSsoLogoutAction({
+        logoutUrl: settings.ssoLogoutUrl,
+        issuerUrl: settings.ssoIssuerUrl,
+        clientId: settings.ssoClientId,
+        postLogoutRedirectUri: getSsoLogoutCallbackUrl(req),
+        idTokenHint: ssoHint?.idToken,
+      });
+    }
+
+    res.json({ ok: true, ssoLogout });
   });
 
   // Self-service 2FA (Authenticator App TOTP + Hardware Security Keys) & Passkeys
@@ -1696,6 +1736,7 @@ async function startServer() {
         ssoTokenUrl: validateOptUrl(body.ssoTokenUrl),
         ssoUserinfoUrl: validateOptUrl(body.ssoUserinfoUrl),
         ssoJwksUrl: validateOptUrl(body.ssoJwksUrl),
+        ssoLogoutUrl: validateOptUrl(body.ssoLogoutUrl),
         ssoClientId: typeof body.ssoClientId === 'string' ? body.ssoClientId : undefined,
         ssoClientSecret: typeof body.ssoClientSecret === 'string' ? body.ssoClientSecret : undefined,
         clearSsoClientSecret: Boolean(body.clearSsoClientSecret),

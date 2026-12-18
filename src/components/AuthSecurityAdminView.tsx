@@ -37,6 +37,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [discovering, setDiscovering] = useState(false);
   const [testingSso, setTestingSso] = useState(false);
   const [copiedCallback, setCopiedCallback] = useState(false);
+  const [copiedLogoutCallback, setCopiedLogoutCallback] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<string | null>(null);
 
@@ -48,6 +49,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [ssoTokenUrl, setSsoTokenUrl] = useState('');
   const [ssoUserinfoUrl, setSsoUserinfoUrl] = useState('');
   const [ssoJwksUrl, setSsoJwksUrl] = useState('');
+  const [ssoLogoutUrl, setSsoLogoutUrl] = useState('');
   const [ssoClientId, setSsoClientId] = useState('');
   const [ssoClientSecret, setSsoClientSecret] = useState('');
   const [ssoHasClientSecret, setSsoHasClientSecret] = useState(false);
@@ -60,6 +62,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   const [discoveredSigningAlgs, setDiscoveredSigningAlgs] = useState<string[]>([]);
   const [localLoginDisabled, setLocalLoginDisabled] = useState(false);
   const [callbackUrl, setCallbackUrl] = useState('');
+  const [logoutCallbackUrl, setLogoutCallbackUrl] = useState('');
 
   const [twoFactorEnabled, setTwoFactorEnabled] = useState(false);
   const [twoFactorEnforced, setTwoFactorEnforced] = useState(false);
@@ -83,6 +86,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
     setSsoTokenUrl(a.ssoTokenUrl || '');
     setSsoUserinfoUrl(a.ssoUserinfoUrl || '');
     setSsoJwksUrl(a.ssoJwksUrl || '');
+    setSsoLogoutUrl(a.ssoLogoutUrl || '');
     setSsoClientId(a.ssoClientId || '');
     setSsoHasClientSecret(a.ssoHasClientSecret);
     setSsoClientSecret('');
@@ -102,6 +106,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
     setSshCapabilities(a.sshCapabilities ?? null);
     setPublicUrl(a.publicUrl || '');
     setCallbackUrl(a.callbackUrl);
+    setLogoutCallbackUrl(a.logoutCallbackUrl || '');
   }
 
   async function loadSettings() {
@@ -190,6 +195,9 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
       if (discovered.jwksUri !== undefined) {
         setSsoJwksUrl(discovered.jwksUri || '');
       }
+      if (discovered.endSessionEndpoint !== undefined) {
+        setSsoLogoutUrl(discovered.endSessionEndpoint || '');
+      }
       const algs = Array.isArray(discovered.idTokenSigningAlgs) ? discovered.idTokenSigningAlgs : [];
       setDiscoveredSigningAlgs(algs);
       const pqAlgs = algs.filter((a) => a === 'ML-DSA-65' || a === 'ML-DSA-87');
@@ -229,6 +237,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
         ssoTokenUrl,
         ssoUserinfoUrl,
         ssoJwksUrl,
+        ssoLogoutUrl,
         ssoClientId,
         ...(ssoClientSecret.trim() ? { ssoClientSecret: ssoClientSecret.trim() } : {}),
         ...(clearSsoClientSecret ? { clearSsoClientSecret: true } : {}),
@@ -276,6 +285,7 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
         ssoTokenUrl,
         ssoUserinfoUrl,
         ssoJwksUrl,
+        ssoLogoutUrl,
         ssoClientId,
         ...(ssoClientSecret.trim() ? { ssoClientSecret: ssoClientSecret.trim() } : {}),
         ...(clearSsoClientSecret ? { clearSsoClientSecret: true } : {}),
@@ -311,11 +321,22 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
   }
 
   async function copyCallback() {
-    if (!callbackUrl) return;
+    const val = callbackUrl || `${window.location.origin}/api/auth/sso/callback`;
     try {
-      await navigator.clipboard.writeText(callbackUrl);
+      await navigator.clipboard.writeText(val);
       setCopiedCallback(true);
       setTimeout(() => setCopiedCallback(false), 1800);
+    } catch {
+      // clipboard unavailable
+    }
+  }
+
+  async function copyLogoutCallback() {
+    const val = logoutCallbackUrl || `${window.location.origin}/api/auth/sso/logout-callback`;
+    try {
+      await navigator.clipboard.writeText(val);
+      setCopiedLogoutCallback(true);
+      setTimeout(() => setCopiedLogoutCallback(false), 1800);
     } catch {
       // clipboard unavailable
     }
@@ -472,24 +493,48 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
           </label>
         </div>
 
-        {/* Callback URL Box */}
-        <div className="p-4 rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 space-y-2">
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              {tr('Redirect / Callback-URL (beim SSO-Anbieter eintragen)', 'Redirect / Callback URL (register at your IdP)')}
-            </span>
-            <button
-              type="button"
-              onClick={copyCallback}
-              className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 cursor-pointer"
-            >
-              <Copy className="w-3.5 h-3.5" />
-              {copiedCallback ? tr('Kopiert', 'Copied') : tr('Kopieren', 'Copy')}
-            </button>
+        {/* Callback & Post-Logout URL Box */}
+        <div className="p-4 rounded-md bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-800 space-y-3">
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                {tr('Redirect / Callback-URL (beim SSO-Anbieter eintragen)', 'Redirect / Callback URL (register at your IdP)')}
+              </span>
+              <button
+                type="button"
+                onClick={copyCallback}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 cursor-pointer"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                {copiedCallback ? tr('Kopiert', 'Copied') : tr('Kopieren', 'Copy')}
+              </button>
+            </div>
+            <code className="block text-xs font-mono text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 break-all">
+              {callbackUrl || `${window.location.origin}/api/auth/sso/callback`}
+            </code>
           </div>
-          <code className="block text-xs font-mono text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 break-all">
-            {callbackUrl || `${window.location.origin}/api/auth/sso/callback`}
-          </code>
+
+          <div className="space-y-1.5 pt-2 border-t border-slate-200/80 dark:border-slate-700/70">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                {tr(
+                  'Logout Callback-URL / Post-Logout Redirect-URL (für Single Sign-Out, z. B. Pocket ID „Logout Callback URLs“)',
+                  'Logout Callback URL / Post-Logout Redirect URL (for Single Sign-Out, e.g. Pocket ID "Logout Callback URLs")'
+                )}
+              </span>
+              <button
+                type="button"
+                onClick={copyLogoutCallback}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:text-blue-900 dark:hover:text-blue-300 cursor-pointer shrink-0"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                {copiedLogoutCallback ? tr('Kopiert', 'Copied') : tr('Kopieren', 'Copy')}
+              </button>
+            </div>
+            <code className="block text-xs font-mono text-slate-900 dark:text-slate-100 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded px-3 py-2 break-all">
+              {logoutCallbackUrl || `${window.location.origin}/api/auth/sso/logout-callback`}
+            </code>
+          </div>
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -606,6 +651,26 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
               {tr(
                 'Wird per Auto-Discovery automatisch geladen. Bleibt das Feld leer, wird die JWKS-URL bei Bedarf über die Issuer-URL ermittelt.',
                 'Filled automatically by Auto-Discovery. If left empty, the JWKS URL is resolved automatically via the Issuer URL.'
+              )}
+            </p>
+          </div>
+
+          <div className="md:col-span-2">
+            <label htmlFor="sso-logout-url" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+              {tr('Logout-URL (end_session_endpoint für Abmeldung beim SSO-Anbieter)', 'Logout URL (end_session_endpoint for IdP Single Sign-Out)')}
+            </label>
+            <input
+              id="sso-logout-url"
+              type="url"
+              value={ssoLogoutUrl}
+              onChange={(e) => setSsoLogoutUrl(e.target.value)}
+              placeholder="https://idp.example.com/api/oidc/end-session"
+              className="w-full px-3 py-2 text-sm font-mono border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
+            />
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1">
+              {tr(
+                'Wird per Auto-Discovery automatisch geladen (z. B. Pocket ID /api/oidc/end-session). Bleibt das Feld leer, wird der Endpunkt beim Abmelden automatisch über die Issuer-URL ermittelt.',
+                'Filled automatically by Auto-Discovery (e.g. Pocket ID /api/oidc/end-session). If left empty, it is resolved automatically via the Issuer URL on sign-out.'
               )}
             </p>
           </div>
@@ -788,8 +853,8 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
                   <span className="block text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                     {canDisableLocalLogin
                       ? tr(
-                          'Blendet Benutzername/Passwort und Passkey auf der Anmeldeseite aus und sperrt lokale Logins serverseitig.',
-                          'Hides username/password and passkey login on the sign-in screen and blocks local logins server-side.'
+                          'Blendet Benutzername/Passwort und Passkey aus, sperrt lokale Logins serverseitig und leitet beim Aufruf automatisch direkt zum SSO-Anmeldeprozess weiter.',
+                          'Hides username/password and passkey login, blocks local logins server-side, and automatically redirects visitors straight to the SSO sign-in flow.'
                         )
                       : tr(
                           'Erst verfügbar, sobald SSO aktiviert, vollständig konfiguriert und erfolgreich getestet wurde.',

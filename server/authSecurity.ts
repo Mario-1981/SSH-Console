@@ -188,6 +188,48 @@ export function getSsoCallbackUrl(req: Request): string {
   return `${getPublicAppOrigin(req)}/api/auth/sso/callback`;
 }
 
+export function getSsoLogoutCallbackUrl(req: Request): string {
+  return `${getPublicAppOrigin(req)}/api/auth/sso/logout-callback`;
+}
+
+// Ephemeral server-side-only SSO session metadata (keeps id_token_hint strictly
+// in process memory — never in browser cookies, localStorage, or disk/DB).
+interface SsoSessionHintEntry {
+  isSso: boolean;
+  idToken?: string;
+  expiresAt: number;
+}
+
+const SSO_SESSION_HINT_TTL_MS = 24 * 60 * 60_000;
+const MAX_SSO_SESSION_HINTS = 5000;
+const ssoSessionHints = new Map<string, SsoSessionHintEntry>();
+
+export function storeSsoSessionHint(sessionToken: string, idToken?: string): void {
+  if (!sessionToken) return;
+  pruneMap(ssoSessionHints);
+  if (ssoSessionHints.size >= MAX_SSO_SESSION_HINTS) {
+    const oldestKey = ssoSessionHints.keys().next().value;
+    if (oldestKey) ssoSessionHints.delete(oldestKey);
+  }
+  ssoSessionHints.set(sessionToken, {
+    isSso: true,
+    idToken: idToken && idToken.trim() ? idToken.trim() : undefined,
+    expiresAt: Date.now() + SSO_SESSION_HINT_TTL_MS,
+  });
+}
+
+export function consumeSsoSessionHint(
+  sessionToken: string | null | undefined
+): { isSso: boolean; idToken?: string } | null {
+  if (!sessionToken) return null;
+  pruneMap(ssoSessionHints);
+  const entry = ssoSessionHints.get(sessionToken);
+  if (!entry) return null;
+  ssoSessionHints.delete(sessionToken);
+  if (entry.expiresAt <= Date.now()) return null;
+  return { isSso: entry.isSso, idToken: entry.idToken };
+}
+
 export function getWebAuthnContext(req: Request): { origin: string; rpId: string } {
   const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
   const baseOrigin =
@@ -237,7 +279,10 @@ const ML_DSA_87_PK_LEN = 2592;
 const ML_DSA_87_SIG_LEN = 4627;
 
 const jwksCache = new Map<string, { keys: OidcJwk[]; expiresAt: number }>();
-const discoveryJwksCache = new Map<string, { jwksUri: string; expiresAt: number }>();
+const discoveryMetaCache = new Map<
+  string,
+  { jwksUri: string; endSessionEndpoint: string; expiresAt: number }
+>();
 
 export function validateExternalEndpointUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
@@ -264,6 +309,7 @@ export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
   tokenEndpoint: string;
   userinfoEndpoint: string;
   jwksUri: string;
+  endSessionEndpoint: string;
   idTokenSigningAlgs: string[];
 }> {
   const cleanIssuer = validateExternalEndpointUrl(issuerUrl).replace(/\/+$/, '');
@@ -287,24 +333,29 @@ export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
       token_endpoint?: string;
       userinfo_endpoint?: string;
       jwks_uri?: string;
+      end_session_endpoint?: string;
       id_token_signing_alg_values_supported?: unknown;
     };
     if (!data.authorization_endpoint || !data.token_endpoint) {
       throw new Error('OIDC Discovery-Antwort enthält keine gültigen Authorization/Token-Endpunkte.');
     }
     const jwksUri = data.jwks_uri ? validateExternalEndpointUrl(data.jwks_uri) : '';
+    const endSessionEndpoint = data.end_session_endpoint
+      ? validateExternalEndpointUrl(data.end_session_endpoint)
+      : '';
     const idTokenSigningAlgs = Array.isArray(data.id_token_signing_alg_values_supported)
       ? data.id_token_signing_alg_values_supported
           .filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           .map((v) => v.trim())
       : [];
     const resolvedIssuer = data.issuer || cleanIssuer;
-    if (jwksUri) {
-      discoveryJwksCache.set(resolvedIssuer.replace(/\/+$/, ''), {
-        jwksUri,
-        expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
-      });
-    }
+    const cacheEntry = {
+      jwksUri,
+      endSessionEndpoint,
+      expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
+    };
+    discoveryMetaCache.set(resolvedIssuer.replace(/\/+$/, ''), cacheEntry);
+    discoveryMetaCache.set(cleanIssuer, cacheEntry);
     return {
       issuer: resolvedIssuer,
       authorizationEndpoint: validateExternalEndpointUrl(data.authorization_endpoint),
@@ -313,6 +364,7 @@ export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
         ? validateExternalEndpointUrl(data.userinfo_endpoint)
         : '',
       jwksUri,
+      endSessionEndpoint,
       idTokenSigningAlgs,
     };
   } finally {
@@ -325,18 +377,89 @@ async function resolveJwksUri(jwksUrl: string | undefined, issuerUrl: string | u
   if (direct) return validateExternalEndpointUrl(direct);
   const issuer = (issuerUrl || '').trim().replace(/\/+$/, '');
   if (!issuer) return '';
-  const cached = discoveryJwksCache.get(issuer);
-  if (cached && cached.expiresAt > Date.now()) {
+  const cached = discoveryMetaCache.get(issuer);
+  if (cached && cached.expiresAt > Date.now() && cached.jwksUri) {
     return cached.jwksUri;
   }
   const discovered = await discoverOidcConfiguration(issuer);
-  if (discovered.jwksUri) {
-    discoveryJwksCache.set(issuer, {
-      jwksUri: discovered.jwksUri,
-      expiresAt: Date.now() + DISCOVERY_CACHE_TTL_MS,
-    });
-  }
   return discovered.jwksUri;
+}
+
+export async function resolveEndSessionEndpoint(
+  logoutUrl: string | undefined,
+  issuerUrl: string | undefined
+): Promise<string> {
+  const direct = (logoutUrl || '').trim();
+  if (direct) {
+    try {
+      return validateExternalEndpointUrl(direct);
+    } catch {
+      return '';
+    }
+  }
+  const issuer = (issuerUrl || '').trim().replace(/\/+$/, '');
+  if (!issuer) return '';
+  const cached = discoveryMetaCache.get(issuer);
+  if (cached && cached.expiresAt > Date.now()) {
+    return cached.endSessionEndpoint;
+  }
+  try {
+    const discovered = await discoverOidcConfiguration(issuer);
+    return discovered.endSessionEndpoint;
+  } catch {
+    return '';
+  }
+}
+
+export interface SsoLogoutAction {
+  endpoint: string;
+  url: string;
+  method: 'GET' | 'POST';
+  params: Record<string, string>;
+}
+
+export async function buildSsoLogoutAction(params: {
+  logoutUrl?: string;
+  issuerUrl?: string;
+  clientId: string;
+  postLogoutRedirectUri: string;
+  idTokenHint?: string;
+}): Promise<SsoLogoutAction | null> {
+  const endpoint = await resolveEndSessionEndpoint(params.logoutUrl, params.issuerUrl);
+  if (!endpoint) return null;
+
+  const formParams: Record<string, string> = {};
+  if (params.idTokenHint && params.idTokenHint.trim()) {
+    formParams.id_token_hint = params.idTokenHint.trim();
+  }
+  if (params.clientId && params.clientId.trim()) {
+    formParams.client_id = params.clientId.trim();
+  }
+  if (params.postLogoutRedirectUri && params.postLogoutRedirectUri.trim()) {
+    formParams.post_logout_redirect_uri = params.postLogoutRedirectUri.trim();
+  }
+
+  // Large Post-Quantum ML-DSA-65 / ML-DSA-87 id_token_hint (~4.8-6.5 KB) can exceed
+  // reverse-proxy URI limits in GET queries; use standard OIDC RP-Initiated Logout POST form.
+  const usePost = Boolean(formParams.id_token_hint && formParams.id_token_hint.length > 2000);
+
+  const getUrl = new URL(endpoint);
+  if (!usePost && formParams.id_token_hint) {
+    getUrl.searchParams.set('id_token_hint', formParams.id_token_hint);
+  }
+  if (formParams.client_id) {
+    getUrl.searchParams.set('client_id', formParams.client_id);
+  }
+  if (formParams.post_logout_redirect_uri) {
+    getUrl.searchParams.set('post_logout_redirect_uri', formParams.post_logout_redirect_uri);
+  }
+
+  return {
+    endpoint,
+    url: getUrl.toString(),
+    method: usePost ? 'POST' : 'GET',
+    params: formParams,
+  };
 }
 
 async function fetchJwksKeys(jwksUri: string, forceRefresh = false): Promise<OidcJwk[]> {
@@ -658,6 +781,7 @@ export interface SsoUserProfile {
   username: string;
   displayName: string;
   email: string;
+  idToken?: string;
   idTokenAlg?: SupportedOidcSigningAlg;
   idTokenPostQuantum?: boolean;
 }
@@ -800,6 +924,9 @@ export async function exchangeSsoCodeForProfile(params: {
     username: sanitizedUsername,
     displayName: displayName.slice(0, 64),
     email,
+    idToken: typeof tokenJson.id_token === 'string' && tokenJson.id_token.trim()
+      ? tokenJson.id_token.trim()
+      : undefined,
     idTokenAlg: verifiedAlg,
     idTokenPostQuantum: isPostQuantumOidcAlg(verifiedAlg),
   };

@@ -18,7 +18,7 @@ use axum::{
     },
     http::{header, HeaderMap, HeaderValue, StatusCode},
     middleware::{self, Next},
-    response::{Html, IntoResponse, Response},
+    response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, patch, post, put},
     Json, Router,
 };
@@ -208,6 +208,10 @@ fn get_sso_callback_url(headers: &HeaderMap) -> String {
     format!("{}/api/auth/sso/callback", get_public_origin(headers))
 }
 
+fn get_sso_logout_callback_url(headers: &HeaderMap) -> String {
+    format!("{}/api/auth/sso/logout-callback", get_public_origin(headers))
+}
+
 fn get_webauthn_context(headers: &HeaderMap) -> (String, String) {
     let origin = get_public_origin(headers);
     let after_scheme = origin
@@ -275,6 +279,7 @@ fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> se
         "ssoTokenUrl": policy.sso_token_url,
         "ssoUserinfoUrl": policy.sso_userinfo_url,
         "ssoJwksUrl": policy.sso_jwks_url,
+        "ssoLogoutUrl": policy.sso_logout_url,
         "ssoClientId": policy.sso_client_id,
         "ssoHasClientSecret": policy.sso_client_secret_enc.is_some(),
         "ssoScopes": policy.sso_scopes,
@@ -296,7 +301,8 @@ fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> se
             "supportedPqKex": caps.supported_pq_kex,
         },
         "publicUrl": policy.public_url,
-        "callbackUrl": get_sso_callback_url(headers)
+        "callbackUrl": get_sso_callback_url(headers),
+        "logoutCallbackUrl": get_sso_logout_callback_url(headers)
     })
 }
 
@@ -345,7 +351,14 @@ fn render_sso_callback_html(payload: serde_json::Value, title: &str, msg: &str) 
           return;
         }}
       }} catch (e) {{}}
-      setTimeout(function () {{ window.location.replace('/'); }}, 900);
+      if (data && data.type === 'SSO_ERROR') {{
+        var errMsg = typeof data.error === 'string' && data.error ? data.error : 'SSO-Anmeldung fehlgeschlagen.';
+        setTimeout(function () {{
+          window.location.replace('/?sso_error=' + encodeURIComponent(errMsg.slice(0, 300)));
+        }}, 250);
+        return;
+      }}
+      window.location.replace('/');
     }})();
   </script>
 </body>
@@ -1084,21 +1097,26 @@ async fn api_sso_callback(
     };
 
     match state.db.create_session(&user.id) {
-        Ok(token) => (
-            jar.add(build_session_cookie(token.clone())),
-            render_sso_callback_html(
-                json!({
-                    "type": "SSO_LOGIN_SUCCESS",
-                    "sessionToken": token,
-                    "created": created
-                }),
-                "SSO-Anmeldung erfolgreich",
-                &format!(
-                    "Angemeldet als {}. Dieses Fenster schließt sich automatisch.",
-                    user.display_name
+        Ok(token) => {
+            state
+                .auth_challenges
+                .store_sso_session_hint(&token, profile.id_token.as_deref());
+            (
+                jar.add(build_session_cookie(token.clone())),
+                render_sso_callback_html(
+                    json!({
+                        "type": "SSO_LOGIN_SUCCESS",
+                        "sessionToken": token,
+                        "created": created
+                    }),
+                    "SSO-Anmeldung erfolgreich",
+                    &format!(
+                        "Angemeldet als {}. Sie werden weitergeleitet...",
+                        user.display_name
+                    ),
                 ),
-            ),
-        ),
+            )
+        }
         Err(e) => (
             jar,
             render_sso_callback_html(
@@ -1110,15 +1128,50 @@ async fn api_sso_callback(
     }
 }
 
+async fn api_sso_logout_callback() -> Redirect {
+    Redirect::to("/?sso_logged_out=1")
+}
+
 async fn api_logout(
     State(state): State<SharedState>,
     jar: CookieJar,
     headers: HeaderMap,
 ) -> impl IntoResponse {
+    let mut is_sso_session = false;
+    let mut id_token_hint: Option<String> = None;
+
     if let Some(tok) = extract_session_token(&jar, &headers) {
+        if let Ok(Some(u)) = state.db.user_by_session(&tok) {
+            if u.auth_provider == "sso" {
+                is_sso_session = true;
+            }
+        }
+        if let Some(hint) = state.auth_challenges.consume_sso_session_hint(&tok) {
+            is_sso_session = true;
+            id_token_hint = hint;
+        }
         state.db.delete_session(&tok);
     }
-    (jar.remove(Cookie::from(SESSION_COOKIE)), Json(json!({ "ok": true })))
+
+    let policy = state.db.get_auth_policy();
+    let sso_logout = if is_sso_session && policy.sso_enabled && policy.is_sso_configured() {
+        let post_logout_uri = get_sso_logout_callback_url(&headers);
+        auth_extra::build_sso_logout_action(
+            &policy.sso_logout_url,
+            &policy.sso_issuer_url,
+            &policy.sso_client_id,
+            &post_logout_uri,
+            id_token_hint.as_deref(),
+        )
+        .await
+    } else {
+        None
+    };
+
+    (
+        jar.remove(Cookie::from(SESSION_COOKIE)),
+        Json(json!({ "ok": true, "ssoLogout": sso_logout })),
+    )
 }
 
 async fn api_user_security(
@@ -1483,6 +1536,7 @@ async fn api_admin_patch_auth_settings(
         req.sso_token_url.as_deref(),
         req.sso_userinfo_url.as_deref(),
         req.sso_jwks_url.as_deref(),
+        req.sso_logout_url.as_deref(),
     ] {
         if let Some(u) = url_opt {
             if !u.trim().is_empty() {
@@ -8281,6 +8335,8 @@ async fn main() {
         .route("/api/auth/sso/url", get(api_sso_url))
         .route("/api/auth/sso/callback", get(api_sso_callback))
         .route("/api/auth/sso/callback/", get(api_sso_callback))
+        .route("/api/auth/sso/logout-callback", get(api_sso_logout_callback))
+        .route("/api/auth/sso/logout-callback/", get(api_sso_logout_callback))
         .route("/api/auth/logout", post(api_logout))
         .route("/api/auth/security", get(api_user_security))
         .route("/api/auth/2fa/totp/setup", post(api_totp_setup))

@@ -133,6 +133,13 @@ export interface AppSettings {
   maxBackgroundJobs?: number;
 }
 
+export interface SsoLogoutAction {
+  endpoint: string;
+  url: string;
+  method: 'GET' | 'POST';
+  params: Record<string, string>;
+}
+
 export interface AdminAuthSettings {
   ssoEnabled: boolean;
   ssoProviderName: string;
@@ -141,6 +148,7 @@ export interface AdminAuthSettings {
   ssoTokenUrl: string;
   ssoUserinfoUrl: string;
   ssoJwksUrl?: string;
+  ssoLogoutUrl?: string;
   ssoClientId: string;
   ssoHasClientSecret: boolean;
   ssoScopes: string;
@@ -159,6 +167,7 @@ export interface AdminAuthSettings {
   sshCapabilities?: SshPqCapabilities;
   publicUrl: string;
   callbackUrl: string;
+  logoutCallbackUrl?: string;
 }
 
 export type LoginResponse =

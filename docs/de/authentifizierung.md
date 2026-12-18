@@ -79,15 +79,17 @@ Unterstützte ID-Token-Signaturalgorithmen: **`ML-DSA-65`**, **`ML-DSA-87`** (Po
 ### Einrichtungsschritte
 
 1. Unter **Öffentliche URL** die externe HTTPS-Adresse eintragen (z. B. `https://ssh.example.net`).
-2. Die angezeigte **Callback-URL** (`https://ssh.example.net/api/auth/sso/callback`) kopieren und im Identity Provider als zulässige Redirect-URI hinterlegen.
-3. **Issuer-URL** eintragen (z. B. `https://id.example.net` für Pocket ID oder `https://idp.example.net/realms/infra`) und auf **Endpunkte automatisch laden** klicken, um Authorization-, Token-, UserInfo- und **JWKS-URL** sowie gemeldete Post-Quantum-Algorithmen automatisch zu übernehmen.
+2. Die angezeigte **Callback-URL** (`https://ssh.example.net/api/auth/sso/callback`) kopieren und im Identity Provider als zulässige Redirect-URI hinterlegen. Für **Single Sign-Out (Abmeldung beim SSO-Anbieter)** zusätzlich die angezeigte **Logout Callback-URL** (`https://ssh.example.net/api/auth/sso/logout-callback`) im Identity Provider eintragen (z. B. in Pocket ID unter **Logout Callback URLs**).
+3. **Issuer-URL** eintragen (z. B. `https://id.example.net` für Pocket ID oder `https://idp.example.net/realms/infra`) und auf **Endpunkte automatisch laden** klicken, um Authorization-, Token-, UserInfo-, **JWKS-URL** und **Logout-URL (`end_session_endpoint`)** sowie gemeldete Post-Quantum-Algorithmen automatisch zu übernehmen.
 4. **Client-ID**, **Client-Secret** (wird mit AES-256-GCM verschlüsselt gespeichert), **Anzeigename des Anbieters** und **Scopes** (Standard: `openid profile email`) hinterlegen.
 5. Optional: **Neue Benutzer bei erstem SSO-Login automatisch anlegen** aktivieren (neue Konten erhalten immer die Standardgruppe `Standard-Benutzer`, niemals `admin`).
 6. Speichern und **SSO-Verbindung jetzt testen** ausführen, um einen echten Anmeldedurchlauf inklusive Signaturprüfung zu verifizieren (der erkannte Signaturalgorithmus, z. B. `ML-DSA-65 (Post-Quantum)`, wird im Status angezeigt).
 
-### Aussperrschutz (Anti-Lockout)
+### Automatische Weiterleitung, Single Sign-Out & Aussperrschutz (Anti-Lockout)
 
-Die Option **Lokale Anmeldung mit Benutzername/Passwort deaktivieren** lässt sich erst aktivieren, *nachdem* ein erfolgreicher SSO-Verbindungstest protokolliert wurde (`ssoTestedAt`). So können sich Administratoren nicht versehentlich durch eine fehlerhafte IdP-Konfiguration aussperren.
+- **Aussperrschutz:** Die Option **Lokale Anmeldung abschalten (nur SSO erlauben)** lässt sich erst aktivieren, *nachdem* ein erfolgreicher SSO-Verbindungstest protokolliert wurde (`ssoTestedAt`). So können sich Administratoren nicht versehentlich durch eine fehlerhafte IdP-Konfiguration aussperren.
+- **Sofortige SSO-Weiterleitung:** Ist SSO aktiv und die lokale Anmeldung deaktiviert, leitet SSH Console Besucher beim Aufruf automatisch direkt zum SSO-Anmeldeprozess weiter. Nach einer bewussten Abmeldung (`?sso_logged_out=1`) oder bei einem SSO-Fehler (`?sso_error=...`) wird die automatische Weiterleitung einmalig pausiert, um Endlosschleifen zu verhindern.
+- **Abmeldung beim SSO-Anbieter (OIDC RP-Initiated Logout):** Beim Klick auf **Abmelden** beendet SSH Console die lokale Sitzung und leitet SSO-Benutzer automatisch zum `end_session_endpoint` des Anbieters (z. B. Pocket ID `/api/oidc/end-session`) weiter. Große Post-Quantum-ID-Tokens (`ML-DSA-65` / `ML-DSA-87`) werden dabei standardkonform per `POST`-Formular als `id_token_hint` übermittelt, sodass keine URL-Längenlimits von Reverse-Proxys überschritten werden.
 
 ---
 

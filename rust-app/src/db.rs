@@ -612,6 +612,7 @@ impl Database {
             sso_token_url: Self::setting_str_locked(conn, "sso_token_url", ""),
             sso_userinfo_url: Self::setting_str_locked(conn, "sso_userinfo_url", ""),
             sso_jwks_url: Self::setting_str_locked(conn, "sso_jwks_url", ""),
+            sso_logout_url: Self::setting_str_locked(conn, "sso_logout_url", ""),
             sso_client_id: Self::setting_str_locked(conn, "sso_client_id", ""),
             sso_client_secret_enc,
             sso_scopes: if scopes.trim().is_empty() {
@@ -3746,6 +3747,7 @@ impl Database {
                 sso_token_url: String::new(),
                 sso_userinfo_url: String::new(),
                 sso_jwks_url: String::new(),
+                sso_logout_url: String::new(),
                 sso_client_id: String::new(),
                 sso_client_secret_enc: None,
                 sso_scopes: "openid profile email".into(),
@@ -3856,6 +3858,9 @@ impl Database {
             }
             s.sso_jwks_url = next;
         }
+        if let Some(ref v) = patch.sso_logout_url {
+            s.sso_logout_url = v.trim().to_string();
+        }
         if let Some(ref v) = patch.sso_client_id {
             let next = v.trim().to_string();
             if next != s.sso_client_id {
@@ -3953,6 +3958,7 @@ impl Database {
         Self::set_setting_locked(&conn, "sso_token_url", &s.sso_token_url)?;
         Self::set_setting_locked(&conn, "sso_userinfo_url", &s.sso_userinfo_url)?;
         Self::set_setting_locked(&conn, "sso_jwks_url", &s.sso_jwks_url)?;
+        Self::set_setting_locked(&conn, "sso_logout_url", &s.sso_logout_url)?;
         Self::set_setting_locked(&conn, "sso_client_id", &s.sso_client_id)?;
         if let Some((ref enc, ref nonce)) = s.sso_client_secret_enc {
             Self::set_setting_locked(&conn, "sso_client_secret_enc", &STANDARD.encode(enc))?;
@@ -5177,6 +5183,7 @@ impl Database {
             "ssoTokenUrl": policy.sso_token_url,
             "ssoUserinfoUrl": policy.sso_userinfo_url,
             "ssoJwksUrl": policy.sso_jwks_url,
+            "ssoLogoutUrl": policy.sso_logout_url,
             "ssoClientId": policy.sso_client_id,
             "ssoClientSecret": sso_client_secret,
             "ssoScopes": policy.sso_scopes,
@@ -5876,6 +5883,7 @@ impl Database {
             Self::set_setting_locked(&conn, "sso_token_url", &get_s("ssoTokenUrl", ""))?;
             Self::set_setting_locked(&conn, "sso_userinfo_url", &get_s("ssoUserinfoUrl", ""))?;
             Self::set_setting_locked(&conn, "sso_jwks_url", &get_s("ssoJwksUrl", ""))?;
+            Self::set_setting_locked(&conn, "sso_logout_url", &get_s("ssoLogoutUrl", ""))?;
             Self::set_setting_locked(&conn, "sso_client_id", &get_s("ssoClientId", ""))?;
             if let Some(secret) = settings
                 .get("ssoClientSecret")
