@@ -296,9 +296,57 @@ fn quote_ssh_config_path(path: &Path) -> String {
     format!("\"{s}\"")
 }
 
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
+fn escape_ssh_percent(value: &str) -> String {
+    value.replace('%', "%%")
+}
+
+/// Erzeugt einen expliziten OpenSSH-`ProxyCommand` für eine Jumphost-Kette.
+/// Wichtig: Wenn der äußere `ssh`-Prozess mit `-v -E <kex.log>` gestartet wird,
+/// gibt OpenSSH bei `-o ProxyJump=...` zwar `-v`, aber NICHT `-E` an die
+/// internen Jumphost-Kindprozesse weiter, wodurch eine riesige Debug-Ausgabe
+/// im Terminal/stderr erscheint. Ein expliziter `ProxyCommand` startet den
+/// Jumphost-Tunnel ohne `-v` (mit `LogLevel ERROR` aus `ssh_config`), während
+/// der äußere `ssh`-Prozess die KEX-Erkennung weiterhin sauber in `kex.log` schreibt.
+pub fn build_jump_proxy_command(
+    ssh_binary: &str,
+    ssh_config_path: &Path,
+    jump_hosts: &[JumpHost],
+) -> Option<String> {
+    let last_hop = jump_hosts.last()?;
+    let bin_escaped = shell_single_quote(&escape_ssh_percent(ssh_binary));
+    let cfg_escaped = shell_single_quote(&escape_ssh_percent(&ssh_config_path.display().to_string()));
+    let mut parts: Vec<String> = vec![
+        bin_escaped,
+        "-F".to_string(),
+        cfg_escaped,
+        "-o".to_string(),
+        "LogLevel=ERROR".to_string(),
+    ];
+    if jump_hosts.len() > 1 {
+        let prev_spec = format_proxy_jump_spec(&jump_hosts[..jump_hosts.len() - 1]);
+        if !prev_spec.is_empty() {
+            parts.push("-o".to_string());
+            parts.push(shell_single_quote(&format!("ProxyJump={prev_spec}")));
+        }
+    }
+    parts.push("-W".to_string());
+    parts.push("'[".to_string() + "%h]:%p'");
+    parts.push("-l".to_string());
+    parts.push(shell_single_quote(&last_hop.ssh_user));
+    parts.push("-p".to_string());
+    parts.push(last_hop.port.to_string());
+    parts.push("--".to_string());
+    parts.push(shell_single_quote(&last_hop.ip_address));
+    Some(parts.join(" "))
+}
+
 /// Schreibt eine temporäre OpenSSH-Konfigurationsdatei (`0600`) mit `Host *`,
 /// sodass Schlüssel, Zertifikat, Host-Key-Richtlinie und Auth-Optionen über `-F`
-/// zuverlässig an alle internen `ProxyJump`-Zwischenhops weitergegeben werden.
+/// zuverlässig an alle internen Jumphost-Zwischenhops weitergegeben werden.
 #[allow(clippy::too_many_arguments)]
 pub fn write_ephemeral_ssh_config(
     temp_dir: &Path,
@@ -313,6 +361,7 @@ pub fn write_ephemeral_ssh_config(
     let cfg_path = temp_dir.join("ssh_config");
     let mut lines: Vec<String> = vec![
         "Host *".to_string(),
+        "  LogLevel ERROR".to_string(),
         format!("  IdentityFile {}", quote_ssh_config_path(key_path)),
     ];
     if let Some(cert) = cert_path {
@@ -1374,10 +1423,18 @@ fn is_benign_known_hosts_added_line(line: &str) -> bool {
         && trimmed.ends_with(" to the list of known hosts.")
 }
 
+fn is_ssh_debug_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed.starts_with("debug1:")
+        || trimmed.starts_with("debug2:")
+        || trimmed.starts_with("debug3:")
+        || trimmed.starts_with("OpenSSH_")
+}
+
 fn filter_benign_ssh_stderr(stderr: &str) -> String {
     let kept: Vec<&str> = stderr
         .lines()
-        .filter(|line| !is_benign_known_hosts_added_line(line))
+        .filter(|line| !is_benign_known_hosts_added_line(line) && !is_ssh_debug_line(line))
         .collect();
     let joined = kept.join("\n");
     if joined.trim().is_empty() {
@@ -1507,7 +1564,7 @@ pub async fn run_ssh_command(
     let kex_log_arg = kex_log_path.display().to_string();
 
     let ssh_config_path: Option<PathBuf>;
-    let base_args: Vec<String> = if !proxy_jump_spec.is_empty() {
+    let base_args: Vec<String> = if !jump_hosts.is_empty() {
         let cfg_path = write_ephemeral_ssh_config(
             tmp_dir.path(),
             &key_path,
@@ -1522,6 +1579,8 @@ pub async fn run_ssh_command(
             effective_pass.is_some(),
             false,
         )?;
+        let proxy_cmd = build_jump_proxy_command("/usr/bin/ssh", &cfg_path, jump_hosts)
+            .ok_or_else(|| "Ungültige Jumphost-Konfiguration.".to_string())?;
         let cfg_str = cfg_path.display().to_string();
         ssh_config_path = Some(cfg_path);
         vec![
@@ -1531,7 +1590,7 @@ pub async fn run_ssh_command(
             "-F".into(),
             cfg_str,
             "-o".into(),
-            format!("ProxyJump={proxy_jump_spec}"),
+            format!("ProxyCommand={proxy_cmd}"),
             "-p".into(),
             port.to_string(),
             format!("{ssh_user}@{ip}"),

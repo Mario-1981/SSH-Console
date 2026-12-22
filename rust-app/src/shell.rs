@@ -387,7 +387,7 @@ pub async fn handle_ssh_websocket(
             .env("TRIXIESSH_PASS_FILE", &pass_path);
     }
 
-    if !proxy_jump_spec.is_empty() {
+    if !ticket.jump_hosts.is_empty() {
         let cfg_path = match crate::ssh::write_ephemeral_ssh_config(
             tmp_dir.path(),
             &key_path,
@@ -409,6 +409,18 @@ pub async fn handle_ssh_websocket(
                 return;
             }
         };
+        let Some(proxy_cmd) =
+            crate::ssh::build_jump_proxy_command("/usr/bin/ssh", &cfg_path, &ticket.jump_hosts)
+        else {
+            wipe_secrets();
+            let _ = ws_tx
+                .send(Message::Text(
+                    json!({ "type": "error", "message": "Ungültige Jumphost-Konfiguration." })
+                        .to_string(),
+                ))
+                .await;
+            return;
+        };
         cmd.arg("-tt")
             .arg("-v")
             .arg("-E")
@@ -416,7 +428,7 @@ pub async fn handle_ssh_websocket(
             .arg("-F")
             .arg(&cfg_path)
             .arg("-o")
-            .arg(format!("ProxyJump={proxy_jump_spec}"))
+            .arg(format!("ProxyCommand={proxy_cmd}"))
             .arg("-p")
             .arg(ticket.port.to_string())
             .arg(format!("{}@{}", ticket.ssh_user, ticket.ip_address))

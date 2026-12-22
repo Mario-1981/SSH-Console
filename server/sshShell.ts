@@ -9,6 +9,7 @@ import type { Writable } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { getUserKnownHostsPath } from './knownHosts.ts';
 import {
+  buildJumpProxyCommand,
   findOpenSshBinary,
   formatJumpHostEndpoint,
   formatProxyJumpSpec,
@@ -617,7 +618,7 @@ function startLiveOpenSshShell(
     }
 
     let sshArgs: string[];
-    if (proxyJumpSpec) {
+    if (jumpHosts.length > 0) {
       const sshConfigPath = writeEphemeralSshConfig({
         tempDir,
         privKeyPath,
@@ -628,6 +629,7 @@ function startLiveOpenSshShell(
         useAskPass: Boolean(effectivePassphrase),
         interactiveShell: true,
       });
+      const proxyCmd = buildJumpProxyCommand(sshBinary, sshConfigPath, jumpHosts);
       sshArgs = [
         '-tt',
         '-v',
@@ -636,7 +638,7 @@ function startLiveOpenSshShell(
         '-F',
         sshConfigPath,
         '-o',
-        `ProxyJump=${proxyJumpSpec}`,
+        proxyCmd ? `ProxyCommand=${proxyCmd}` : `ProxyJump=${proxyJumpSpec}`,
         '-p',
         String(ticket.port),
         `${ticket.sshUser}@${ticket.ipAddress}`,
