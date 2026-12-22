@@ -387,7 +387,7 @@ pub async fn handle_ssh_websocket(
             .env("TRIXIESSH_PASS_FILE", &pass_path);
     }
 
-    if !ticket.jump_hosts.is_empty() {
+    if !proxy_jump_spec.is_empty() {
         let cfg_path = match crate::ssh::write_ephemeral_ssh_config(
             tmp_dir.path(),
             &key_path,
@@ -409,26 +409,14 @@ pub async fn handle_ssh_websocket(
                 return;
             }
         };
-        let Some(proxy_cmd) =
-            crate::ssh::build_jump_proxy_command("/usr/bin/ssh", &cfg_path, &ticket.jump_hosts)
-        else {
-            wipe_secrets();
-            let _ = ws_tx
-                .send(Message::Text(
-                    json!({ "type": "error", "message": "Ungültige Jumphost-Konfiguration." })
-                        .to_string(),
-                ))
-                .await;
-            return;
-        };
+        // Bei ProxyJump bewusst ohne `-v`/`-E`: OpenSSH gibt `-v` an interne
+        // Jumphost-Kindprozesse weiter, jedoch nicht `-E`, was sonst zu massiver
+        // Debug-Ausgabe im Terminal führt.
         cmd.arg("-tt")
-            .arg("-v")
-            .arg("-E")
-            .arg(&kex_log_path)
             .arg("-F")
             .arg(&cfg_path)
             .arg("-o")
-            .arg(format!("ProxyCommand={proxy_cmd}"))
+            .arg(format!("ProxyJump={proxy_jump_spec}"))
             .arg("-p")
             .arg(ticket.port.to_string())
             .arg(format!("{}@{}", ticket.ssh_user, ticket.ip_address))
@@ -583,7 +571,7 @@ pub async fn handle_ssh_websocket(
     let mut kex_tick = tokio::time::interval(Duration::from_millis(150));
     let mut kex_polls: u32 = 0;
     let mut detected_kex = String::new();
-    let mut kex_emitted = false;
+    let mut kex_emitted = !proxy_jump_spec.is_empty();
 
     loop {
         tokio::select! {

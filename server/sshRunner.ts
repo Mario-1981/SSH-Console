@@ -263,55 +263,6 @@ export function formatProxyJumpSpec(jumpHosts?: JumpHost[]): string {
   return jumpHosts.map((hop) => formatJumpHostEndpoint(hop)).join(',');
 }
 
-function shellSingleQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-function escapeSshPercent(value: string): string {
-  return value.replace(/%/g, '%%');
-}
-
-/**
- * Builds an explicit OpenSSH ProxyCommand for a jump host chain.
- * When the outer ssh process runs with `-v -E <kex.log>`, OpenSSH's implicit
- * ProxyJump forwards `-v` WITHOUT `-E` to child jump-host ssh processes,
- * dumping verbose debug1 logs to stderr/PTY. An explicit ProxyCommand runs
- * jump-host tunnels quietly at LogLevel ERROR while the outer ssh still writes
- * negotiated KEX metadata cleanly to kex.log.
- */
-export function buildJumpProxyCommand(
-  sshBinary: string,
-  sshConfigPath: string,
-  jumpHosts?: JumpHost[]
-): string | null {
-  if (!Array.isArray(jumpHosts) || jumpHosts.length === 0) return null;
-  const lastHop = jumpHosts[jumpHosts.length - 1];
-  const parts: string[] = [
-    shellSingleQuote(escapeSshPercent(sshBinary)),
-    '-F',
-    shellSingleQuote(escapeSshPercent(sshConfigPath)),
-    '-o',
-    'LogLevel=ERROR',
-  ];
-  if (jumpHosts.length > 1) {
-    const prevSpec = formatProxyJumpSpec(jumpHosts.slice(0, -1));
-    if (prevSpec) {
-      parts.push('-o', shellSingleQuote(`ProxyJump=${prevSpec}`));
-    }
-  }
-  parts.push(
-    '-W',
-    "'[%h]:%p'",
-    '-l',
-    shellSingleQuote(lastHop.sshUser),
-    '-p',
-    String(lastHop.port),
-    '--',
-    shellSingleQuote(lastHop.ipAddress)
-  );
-  return parts.join(' ');
-}
-
 export function writeEphemeralSshConfig(params: {
   tempDir: string;
   privKeyPath: string;
@@ -326,7 +277,6 @@ export function writeEphemeralSshConfig(params: {
   const configPath = path.join(params.tempDir, 'ssh_config');
   const lines = [
     'Host *',
-    '  LogLevel ERROR',
     `  IdentityFile "${params.privKeyPath}"`,
     ...(params.certPath ? [`  CertificateFile "${params.certPath}"`] : []),
     '  IdentitiesOnly yes',
@@ -571,10 +521,10 @@ export async function executeSshCommand(params: {
       let lastNegotiatedKex = '';
 
       let baseArgs: string[];
-      if (jumpHosts.length > 0) {
-        // Ephemeral ssh_config (-F) + explicit silent ProxyCommand ensures IdentityFile,
-        // CertificateFile, KexAlgorithms (Post-Quantum), known_hosts, and AskPass settings
-        // apply across all hops WITHOUT forwarding `-v` to jump-host child processes.
+      if (proxyJumpSpec) {
+        // Ephemeral ssh_config (-F) is automatically forwarded by OpenSSH to every ProxyJump hop,
+        // ensuring IdentityFile, CertificateFile, KexAlgorithms (Post-Quantum), known_hosts, and AskPass settings apply across all hops.
+        // Omit `-v`/`-E` for ProxyJump because OpenSSH propagates `-v` (but not `-E`) to jump-host child processes.
         const sshConfigPath = writeEphemeralSshConfig({
           tempDir,
           privKeyPath,
@@ -585,15 +535,11 @@ export async function executeSshCommand(params: {
           batchMode: !useAskPass,
           useAskPass,
         });
-        const proxyCmd = buildJumpProxyCommand(sshBinary, sshConfigPath, jumpHosts);
         baseArgs = [
-          '-v',
-          '-E',
-          kexLogPath,
           '-F',
           sshConfigPath,
           '-o',
-          proxyCmd ? `ProxyCommand=${proxyCmd}` : `ProxyJump=${proxyJumpSpec}`,
+          `ProxyJump=${proxyJumpSpec}`,
           '-p',
           String(params.port),
           `${params.sshUser}@${params.ipAddress}`,

@@ -9,7 +9,6 @@ import type { Writable } from 'node:stream';
 import { WebSocket, WebSocketServer } from 'ws';
 import { getUserKnownHostsPath } from './knownHosts.ts';
 import {
-  buildJumpProxyCommand,
   findOpenSshBinary,
   formatJumpHostEndpoint,
   formatProxyJumpSpec,
@@ -618,7 +617,7 @@ function startLiveOpenSshShell(
     }
 
     let sshArgs: string[];
-    if (jumpHosts.length > 0) {
+    if (proxyJumpSpec) {
       const sshConfigPath = writeEphemeralSshConfig({
         tempDir,
         privKeyPath,
@@ -629,16 +628,14 @@ function startLiveOpenSshShell(
         useAskPass: Boolean(effectivePassphrase),
         interactiveShell: true,
       });
-      const proxyCmd = buildJumpProxyCommand(sshBinary, sshConfigPath, jumpHosts);
+      // Omit `-v`/`-E` for ProxyJump because OpenSSH propagates `-v` (but not `-E`)
+      // to jump-host child processes, which otherwise floods the terminal with debug logs.
       sshArgs = [
         '-tt',
-        '-v',
-        '-E',
-        kexLogPath,
         '-F',
         sshConfigPath,
         '-o',
-        proxyCmd ? `ProxyCommand=${proxyCmd}` : `ProxyJump=${proxyJumpSpec}`,
+        `ProxyJump=${proxyJumpSpec}`,
         '-p',
         String(ticket.port),
         `${ticket.sshUser}@${ticket.ipAddress}`,
@@ -724,14 +721,16 @@ function startLiveOpenSshShell(
       certificateName: certificate.name,
     });
 
-    let pollTicks = 0;
-    kexPollTimer = setInterval(() => {
-      pollTicks += 1;
-      inspectKexLog(false);
-      if (kexEmitted || pollTicks >= 100) {
-        stopKexPolling();
-      }
-    }, 150);
+    if (!proxyJumpSpec) {
+      let pollTicks = 0;
+      kexPollTimer = setInterval(() => {
+        pollTicks += 1;
+        inspectKexLog(false);
+        if (kexEmitted || pollTicks >= 100) {
+          stopKexPolling();
+        }
+      }, 150);
+    }
 
     child.stdout?.on('data', (chunk: Buffer) => {
       sendJson(ws, { type: 'output', data: chunk.toString('utf8') });
