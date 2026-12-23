@@ -299,6 +299,9 @@ fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> se
             "sshAvailable": caps.ssh_available,
             "sshVersion": caps.ssh_version,
             "supportedPqKex": caps.supported_pq_kex,
+            "supportedPqSig": caps.supported_pq_sig,
+            "pqSigSupported": caps.pq_sig_supported,
+            "pqCertSupported": caps.pq_cert_supported,
         },
         "publicUrl": policy.public_url,
         "callbackUrl": get_sso_callback_url(headers),
@@ -421,12 +424,29 @@ async fn api_status(
 ) -> impl IntoResponse {
     let initialized = state.db.is_initialized().unwrap_or(false);
     let user = current_user(&state, &jar, &headers).ok().map(|(u, _)| u);
-    Json(json!({
+    let caps = ssh::get_openssh_pq_capabilities();
+    let ssh_caps = if user.is_some() {
+        Some(json!({
+            "sshAvailable": caps.ssh_available,
+            "sshVersion": caps.ssh_version,
+            "supportedPqKex": caps.supported_pq_kex,
+            "supportedPqSig": caps.supported_pq_sig,
+            "pqSigSupported": caps.pq_sig_supported,
+            "pqCertSupported": caps.pq_cert_supported,
+        }))
+    } else {
+        None
+    };
+    let mut payload = json!({
         "initialized": initialized,
         "settings": serialize_public_settings(&state),
         "user": user,
         "opensshAvailable": Path::new("/usr/bin/ssh").exists()
-    }))
+    });
+    if let (Some(obj), Some(c)) = (payload.as_object_mut(), ssh_caps) {
+        obj.insert("sshCapabilities".into(), c);
+    }
+    Json(payload)
 }
 
 async fn api_setup(
@@ -3291,13 +3311,14 @@ async fn api_generate_test_cert(
         user.permissions.generate_test_certificates,
         "Ihre Benutzergruppe darf keine Zertifikate erzeugen.",
     )?;
+    let key_algorithm = ssh::normalize_ssh_key_algorithm(req.algorithm.as_deref());
     let key_id = req
         .key_id
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|s| s.chars().take(64).collect::<String>())
-        .unwrap_or_else(|| format!("{}-ed25519", user.username));
+        .unwrap_or_else(|| format!("{}-{key_algorithm}", user.username));
     let passphrase = req.passphrase.as_deref().unwrap_or("");
     if user.role != "admin"
         && user.permissions.require_certificate_passphrase
@@ -3312,12 +3333,13 @@ async fn api_generate_test_cert(
         auth::validate_password_complexity(passphrase)
             .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
     }
-    let generated = ssh::generate_test_cert_bundle(&key_id, passphrase)
+    let generated = ssh::generate_test_cert_bundle(&key_id, passphrase, Some(key_algorithm), false)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     Ok(Json(json!({
         "privateKey": generated.private_key,
-        "publicKey": generated.public_key
+        "publicKey": generated.public_key,
+        "algorithm": if key_algorithm == "mldsa44-ed25519" { "ssh-mldsa44-ed25519" } else { "ssh-ed25519" }
     })))
 }
 
@@ -3393,7 +3415,13 @@ async fn api_admin_generate_ca(
         }
     }
 
-    let generated = ssh::generate_test_cert_bundle(&clean_name, &req.passphrase)
+    let key_algorithm = ssh::normalize_ssh_key_algorithm(req.algorithm.as_deref());
+    let generated = ssh::generate_test_cert_bundle(
+        &clean_name,
+        &req.passphrase,
+        Some(key_algorithm),
+        key_algorithm == "mldsa44-ed25519",
+    )
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let inspection =

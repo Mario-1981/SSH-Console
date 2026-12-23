@@ -876,6 +876,8 @@ pub struct GenerateTestCertRequest {
     #[serde(alias = "key_id")]
     pub key_id: Option<String>,
     pub passphrase: Option<String>,
+    #[serde(default)]
+    pub algorithm: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -888,6 +890,8 @@ pub struct GenerateCaRequest {
     pub store_passphrase: Option<bool>,
     #[serde(default)]
     pub overwrite: Option<bool>,
+    #[serde(default)]
+    pub algorithm: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

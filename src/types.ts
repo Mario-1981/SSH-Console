@@ -103,11 +103,15 @@ export interface UserSecurityStatus {
 
 export type PostQuantumKexPolicy = 'preferred' | 'strict';
 export type ServerPostQuantumKex = 'default' | PostQuantumKexPolicy;
+export type SshKeyAlgorithm = 'ed25519' | 'mldsa44-ed25519';
 
 export interface SshPqCapabilities {
   sshAvailable: boolean;
   sshVersion: string;
   supportedPqKex: string[];
+  supportedPqSig?: string[];
+  pqSigSupported?: boolean;
+  pqCertSupported?: boolean;
 }
 
 export interface AppSettings {
@@ -191,6 +195,7 @@ export interface AppStatus {
   settings: AppSettings;
   user: User | null;
   opensshAvailable: boolean;
+  sshCapabilities?: SshPqCapabilities;
 }
 
 export type CommandKind = 'single' | 'chain' | 'workflow';

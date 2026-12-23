@@ -27,12 +27,79 @@ const CLASSICAL_FALLBACK_KEX_ALGORITHMS: &[&str] = &[
     "diffie-hellman-group18-sha512",
 ];
 
+const PREFERRED_PQ_SIG_ALGORITHMS: &[&str] = &["ssh-mldsa44-ed25519"];
+const PQ_CERT_ALGORITHM: &str = "ssh-mldsa44-ed25519-cert-v01@openssh.com";
+
 #[derive(Debug, Clone)]
 pub struct OpenSshPqCapabilities {
     pub ssh_available: bool,
     pub ssh_version: String,
     pub supported_pq_kex: Vec<String>,
     pub supported_classical_fallback: Vec<String>,
+    pub supported_pq_sig: Vec<String>,
+    pub pq_sig_supported: bool,
+    pub pq_cert_supported: bool,
+}
+
+pub fn is_openssh_version_at_least(
+    version_str: &str,
+    req_major: u32,
+    req_minor: u32,
+    req_patch: u32,
+) -> bool {
+    let Some(idx) = version_str.find("OpenSSH_") else {
+        return false;
+    };
+    let rest = &version_str[idx + "OpenSSH_".len()..];
+    let token = rest
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '.'))
+        .next()
+        .unwrap_or("");
+    let Some((maj_str, after_dot)) = token.split_once('.') else {
+        return false;
+    };
+    let Ok(major) = maj_str.parse::<u32>() else {
+        return false;
+    };
+    let (minor, patch_opt): (u32, Option<u32>) = if let Some((m, p)) = after_dot.split_once('p') {
+        let Ok(min_val) = m.parse::<u32>() else {
+            return false;
+        };
+        let p_digits: String = p.chars().take_while(|c| c.is_ascii_digit()).collect();
+        (min_val, p_digits.parse::<u32>().ok())
+    } else {
+        let m_digits: String = after_dot.chars().take_while(|c| c.is_ascii_digit()).collect();
+        let Ok(min_val) = m_digits.parse::<u32>() else {
+            return false;
+        };
+        (min_val, None)
+    };
+    if major != req_major {
+        return major > req_major;
+    }
+    if minor != req_minor {
+        return minor > req_minor;
+    }
+    match patch_opt {
+        None => true,
+        Some(p) => p >= req_patch,
+    }
+}
+
+fn query_openssh_list(ssh_path: &Path, query_type: &str) -> HashSet<String> {
+    StdCommand::new(ssh_path)
+        .args(["-Q", query_type])
+        .stdin(Stdio::null())
+        .output()
+        .ok()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .map(|l| l.trim().to_string())
+                .filter(|l| !l.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 static PQ_CAPABILITIES_CACHE: OnceLock<OpenSshPqCapabilities> = OnceLock::new();
@@ -46,6 +113,9 @@ pub fn get_openssh_pq_capabilities() -> &'static OpenSshPqCapabilities {
                 ssh_version: String::new(),
                 supported_pq_kex: Vec::new(),
                 supported_classical_fallback: Vec::new(),
+                supported_pq_sig: Vec::new(),
+                pq_sig_supported: false,
+                pq_cert_supported: false,
             };
         }
 
@@ -66,19 +136,10 @@ pub fn get_openssh_pq_capabilities() -> &'static OpenSshPqCapabilities {
             })
             .unwrap_or_default();
 
-        let available_kex: HashSet<String> = StdCommand::new(ssh_path)
-            .args(["-Q", "kex"])
-            .stdin(Stdio::null())
-            .output()
-            .ok()
-            .map(|o| {
-                String::from_utf8_lossy(&o.stdout)
-                    .lines()
-                    .map(|l| l.trim().to_string())
-                    .filter(|l| !l.is_empty())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let available_kex = query_openssh_list(ssh_path, "kex");
+        let available_sig = query_openssh_list(ssh_path, "sig");
+        let available_key = query_openssh_list(ssh_path, "key");
+        let available_key_cert = query_openssh_list(ssh_path, "key-cert");
 
         let supported_pq_kex = PREFERRED_PQ_KEX_ALGORITHMS
             .iter()
@@ -90,12 +151,28 @@ pub fn get_openssh_pq_capabilities() -> &'static OpenSshPqCapabilities {
             .filter(|alg| available_kex.contains(**alg))
             .map(|s| (*s).to_string())
             .collect();
+        let supported_pq_sig: Vec<String> = PREFERRED_PQ_SIG_ALGORITHMS
+            .iter()
+            .filter(|alg| available_sig.contains(**alg) || available_key.contains(**alg))
+            .map(|s| (*s).to_string())
+            .collect();
+        let pq_sig_supported = supported_pq_sig
+            .iter()
+            .any(|s| s == "ssh-mldsa44-ed25519");
+        let has_cert_key_type = available_key_cert.contains(PQ_CERT_ALGORITHM)
+            || available_key.contains(PQ_CERT_ALGORITHM);
+        let pq_cert_supported = pq_sig_supported
+            && has_cert_key_type
+            && is_openssh_version_at_least(&ssh_version, 10, 6, 2);
 
         OpenSshPqCapabilities {
             ssh_available: true,
             ssh_version,
             supported_pq_kex,
             supported_classical_fallback,
+            supported_pq_sig,
+            pq_sig_supported,
+            pq_cert_supported,
         }
     })
 }
@@ -1274,12 +1351,46 @@ pub async fn sign_user_public_key_with_ca(
     Ok(format!("{}\n", signed_cert.trim()))
 }
 
-/// Erzeugt ein OpenSSH-Ed25519-Schlüsselpaar (zertifikat + zertifikat.pub)
+pub fn normalize_ssh_key_algorithm(raw: Option<&str>) -> &'static str {
+    match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        Some("mldsa44-ed25519") | Some("ssh-mldsa44-ed25519") => "mldsa44-ed25519",
+        _ => "ed25519",
+    }
+}
+
+/// Erzeugt ein OpenSSH-Schlüsselpaar (Standard: `ed25519`, optional: `mldsa44-ed25519` ab OpenSSH 10.6 / 10.6p2)
 /// über `/usr/bin/ssh-keygen` ohne CA-Zertifikat, optional mit Passwort verschlüsselt.
 pub async fn generate_test_cert_bundle(
     key_id: &str,
     passphrase: &str,
+    algorithm: Option<&str>,
+    require_cert_support: bool,
 ) -> Result<GeneratedTestBundle, String> {
+    let key_type = normalize_ssh_key_algorithm(algorithm);
+    if key_type == "mldsa44-ed25519" {
+        let caps = get_openssh_pq_capabilities();
+        if !caps.ssh_available || !caps.pq_sig_supported {
+            let detected = if caps.ssh_version.is_empty() {
+                "nicht installiert"
+            } else {
+                caps.ssh_version.as_str()
+            };
+            return Err(format!(
+                "Der Post-Quantum-Signaturalgorithmus ssh-mldsa44-ed25519 erfordert lokal installiertes OpenSSH >= 10.6 (aktuell erkannt: {detected})."
+            ));
+        }
+        if require_cert_support && !caps.pq_cert_supported {
+            let detected = if caps.ssh_version.is_empty() {
+                "nicht installiert"
+            } else {
+                caps.ssh_version.as_str()
+            };
+            return Err(format!(
+                "CA-Signaturen und Zertifikate mit ssh-mldsa44-ed25519 erfordern OpenSSH >= 10.6p2 (aktuell erkannt: {detected})."
+            ));
+        }
+    }
+
     let tmp_dir = TempDir::new().map_err(|e| format!("Temp-Verzeichnis fehlgeschlagen: {e}"))?;
     fs::set_permissions(tmp_dir.path(), fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("chmod 0700 fehlgeschlagen: {e}"))?;
@@ -1288,7 +1399,7 @@ pub async fn generate_test_cert_bundle(
     let pub_path = tmp_dir.path().join("zertifikat.pub");
 
     let user_out = Command::new("/usr/bin/ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N"])
+        .args(["-q", "-t", key_type, "-N"])
         .arg(passphrase)
         .args(["-C", key_id, "-f"])
         .arg(&user_path)

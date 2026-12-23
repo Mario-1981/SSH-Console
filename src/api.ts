@@ -667,10 +667,15 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  generateTestCertificate: (payload: { keyId: string; passphrase?: string }) =>
+  generateTestCertificate: (payload: {
+    keyId: string;
+    passphrase?: string;
+    algorithm?: 'ed25519' | 'mldsa44-ed25519';
+  }) =>
     request<{
       privateKey: string;
       publicKey: string;
+      algorithm?: string;
     }>('/api/certificates/generate-test', {
       method: 'POST',
       body: JSON.stringify(payload),
@@ -914,6 +919,7 @@ export const api = {
     passphrase: string;
     storePassphrase: boolean;
     overwrite?: boolean;
+    algorithm?: 'ed25519' | 'mldsa44-ed25519';
   }) =>
     request<{
       ca: CertificateAuthority;

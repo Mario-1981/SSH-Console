@@ -294,6 +294,22 @@ export function validateAndParseCertificateBundle(
     const q = reader.readString();
     const baseAlgo = certAlgo.replace('-cert-v01@openssh.com', '');
     certifiedPubBlob = Buffer.concat([writeSshString(baseAlgo), writeSshString(curve), writeSshString(q)]);
+  } else if (certAlgo === 'ssh-mldsa44-ed25519-cert-v01@openssh.com') {
+    // Match the exact SSH-string public key payload layout from zertifikat.pub
+    // (supports both single composite 1344-byte string and 2-component string encodings)
+    let fieldCount = 0;
+    const pubFieldReader = new SshBufferReader(pubParsed.blob);
+    pubFieldReader.readUtf8(); // "ssh-mldsa44-ed25519"
+    while (pubFieldReader.remaining() > 0 && fieldCount < 4) {
+      pubFieldReader.readString();
+      fieldCount++;
+    }
+    if (fieldCount === 0) fieldCount = 1;
+    const parts: Buffer[] = [writeSshString('ssh-mldsa44-ed25519')];
+    for (let i = 0; i < fieldCount; i++) {
+      parts.push(writeSshString(reader.readString()));
+    }
+    certifiedPubBlob = Buffer.concat(parts);
   } else if (certAlgo.startsWith('sk-ssh-ed25519-cert-v01@openssh.com')) {
     const pk = reader.readString();
     const app = reader.readString();

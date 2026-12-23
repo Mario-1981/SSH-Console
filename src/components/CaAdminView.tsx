@@ -19,10 +19,11 @@ import { api } from '../api';
 import { useI18n } from '../i18n';
 import { getPasswordComplexityError } from '../passwordPolicy';
 import { PasswordStrengthHint } from './PasswordStrengthHint';
-import type { CertificateAuthority, User } from '../types';
+import type { CertificateAuthority, SshKeyAlgorithm, SshPqCapabilities, User } from '../types';
 
 interface CaAdminViewProps {
   currentUser: User;
+  sshCapabilities?: SshPqCapabilities | null;
 }
 
 function downloadTextFile(filename: string, content: string) {
@@ -37,7 +38,7 @@ function downloadTextFile(filename: string, content: string) {
   URL.revokeObjectURL(url);
 }
 
-export function CaAdminView({ currentUser }: CaAdminViewProps) {
+export function CaAdminView({ currentUser, sshCapabilities }: CaAdminViewProps) {
   const { tr, formatDateTime } = useI18n();
   const [cas, setCas] = useState<CertificateAuthority[]>([]);
   const [loading, setLoading] = useState(true);
@@ -70,6 +71,7 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [genName, setGenName] = useState('');
   const [genDescription, setGenDescription] = useState('');
+  const [genAlgorithm, setGenAlgorithm] = useState<SshKeyAlgorithm>('ed25519');
   const [genPassphrase, setGenPassphrase] = useState('');
   const [genPassphraseConfirm, setGenPassphraseConfirm] = useState('');
   const [genStorePassphrase, setGenStorePassphrase] = useState(false);
@@ -133,7 +135,7 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
 
       if (
         lower.endsWith('.pub') ||
-        /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)/.test(text.trim())
+        /^(ssh-ed25519|ssh-mldsa44-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)/.test(text.trim())
       ) {
         setPubFile(file.name);
         setPubContent(text);
@@ -195,6 +197,7 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
     setGenError(null);
     setGenName(`${currentUser.username}-ca`);
     setGenDescription('');
+    setGenAlgorithm('ed25519');
     setGenPassphrase('');
     setGenPassphraseConfirm('');
     setGenStorePassphrase(false);
@@ -205,6 +208,7 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
   function closeGenerateModal() {
     if (generating) return;
     setShowGenerateModal(false);
+    setGenAlgorithm('ed25519');
     setGenPassphrase('');
     setGenPassphraseConfirm('');
     setGenStorePassphrase(false);
@@ -267,6 +271,7 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
         passphrase: genPassphrase,
         storePassphrase: genStorePassphrase,
         overwrite: Boolean(matchingGenCa && genConfirmOverwrite),
+        algorithm: genAlgorithm,
       });
       await loadCas();
       setLastGeneratedCa({
@@ -274,6 +279,11 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
         privateKey: res.generated.privateKey,
         publicKey: res.generated.publicKey,
       });
+
+      const algoLabelDe =
+        genAlgorithm === 'mldsa44-ed25519' ? 'ssh-mldsa44-ed25519 (PQ-Hybrid)' : 'Ed25519';
+      const algoLabelEn =
+        genAlgorithm === 'mldsa44-ed25519' ? 'ssh-mldsa44-ed25519 (PQ hybrid)' : 'Ed25519';
 
       const passNoteDe = genStorePassphrase
         ? ' (passwortgeschützt, Passwort verschlüsselt gespeichert)'
@@ -285,16 +295,17 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
       setSuccess(
         res.replaced
           ? tr(
-              `Bestehende CA „${res.ca.name}“ wurde mit einem neu erzeugten Ed25519-CA-Schlüsselpaar (ca, ca.pub)${passNoteDe} überschrieben.`,
-              `Existing CA "${res.ca.name}" was replaced with a newly generated Ed25519 CA keypair (ca, ca.pub)${passNoteEn}.`
+              `Bestehende CA „${res.ca.name}“ wurde mit einem neu erzeugten ${algoLabelDe}-CA-Schlüsselpaar (ca, ca.pub)${passNoteDe} überschrieben.`,
+              `Existing CA "${res.ca.name}" was replaced with a newly generated ${algoLabelEn} CA keypair (ca, ca.pub)${passNoteEn}.`
             )
           : tr(
-              `CA „${res.ca.name}“ (ca, ca.pub)${passNoteDe} wurde erzeugt, verifiziert und verschlüsselt gespeichert.`,
-              `CA "${res.ca.name}" (ca, ca.pub)${passNoteEn} was generated, verified, and stored encrypted.`
+              `CA „${res.ca.name}“ (${algoLabelDe}, ca, ca.pub)${passNoteDe} wurde erzeugt, verifiziert und verschlüsselt gespeichert.`,
+              `CA "${res.ca.name}" (${algoLabelEn}, ca, ca.pub)${passNoteEn} was generated, verified, and stored encrypted.`
             )
       );
 
       setShowGenerateModal(false);
+      setGenAlgorithm('ed25519');
       setGenPassphrase('');
       setGenPassphraseConfirm('');
       setGenStorePassphrase(false);
@@ -1339,7 +1350,7 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
                   id="generate-ca-modal-title"
                   className="font-display text-base font-semibold text-slate-900 dark:text-slate-100"
                 >
-                  {tr('CA-Zertifikat erzeugen (Ed25519)', 'Generate CA Certificate (Ed25519)')}
+                  {tr('CA-Zertifikat erzeugen', 'Generate CA Certificate')}
                 </h2>
               </div>
               <button
@@ -1355,10 +1366,15 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
 
             <div className="p-5 space-y-4">
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                {tr(
-                  'Erzeugt ein neues passwortgeschütztes Ed25519-CA-Schlüsselpaar (ca und ca.pub) zum Signieren von SSH-Benutzerzertifikaten.',
-                  'Generates a new passphrase-protected Ed25519 CA keypair (ca and ca.pub) for signing SSH user certificates.'
-                )}
+                {genAlgorithm === 'mldsa44-ed25519'
+                  ? tr(
+                      'Erzeugt ein neues passwortgeschütztes ssh-mldsa44-ed25519-CA-Schlüsselpaar (ML-DSA-44 + Ed25519, ca und ca.pub) zum Signieren von Post-Quantum-SSH-Zertifikaten.',
+                      'Generates a new passphrase-protected ssh-mldsa44-ed25519 CA keypair (ML-DSA-44 + Ed25519, ca and ca.pub) for signing post-quantum SSH certificates.'
+                    )
+                  : tr(
+                      'Erzeugt ein neues passwortgeschütztes Ed25519-CA-Schlüsselpaar (ca und ca.pub) zum Signieren von SSH-Benutzerzertifikaten.',
+                      'Generates a new passphrase-protected Ed25519 CA keypair (ca and ca.pub) for signing SSH user certificates.'
+                    )}
               </p>
 
               {genError && (
@@ -1417,6 +1433,83 @@ export function CaAdminView({ currentUser }: CaAdminViewProps) {
                   placeholder={tr('z. B. User-CA Produktion', 'e.g. Production User CA')}
                   className="w-full px-3 py-2 text-sm border border-slate-300 dark:border-slate-700 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600"
                 />
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  {tr('Schlüsselalgorithmus', 'Key Algorithm')}
+                </span>
+                <div className="grid grid-cols-1 gap-2">
+                  <label
+                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                      genAlgorithm === 'ed25519'
+                        ? 'border-blue-600 dark:border-blue-500 bg-blue-50/50 dark:bg-blue-950/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="gen-ca-algo"
+                      value="ed25519"
+                      checked={genAlgorithm === 'ed25519'}
+                      onChange={() => setGenAlgorithm('ed25519')}
+                      className="mt-0.5 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">
+                        <span className="font-mono">ssh-ed25519</span>{' '}
+                        <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          ({tr('Standard', 'Default')})
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        {tr(
+                          'Maximal kompatibel mit allen OpenSSH-Zielservern.',
+                          'Maximum compatibility with all OpenSSH target servers.'
+                        )}
+                      </p>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-xs transition-colors ${
+                      !sshCapabilities?.pqCertSupported
+                        ? 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/60 opacity-65 cursor-not-allowed'
+                        : genAlgorithm === 'mldsa44-ed25519'
+                        ? 'border-blue-600 dark:border-blue-500 bg-blue-50/50 dark:bg-blue-950/30 cursor-pointer'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="gen-ca-algo"
+                      value="mldsa44-ed25519"
+                      disabled={!sshCapabilities?.pqCertSupported}
+                      checked={genAlgorithm === 'mldsa44-ed25519'}
+                      onChange={() => setGenAlgorithm('mldsa44-ed25519')}
+                      className="mt-0.5 text-blue-700 focus:ring-blue-600 cursor-pointer disabled:cursor-not-allowed"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">
+                        <span className="font-mono">ssh-mldsa44-ed25519</span>{' '}
+                        <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          ({tr('Optional · Post-Quantum', 'Optional · Post-Quantum')})
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        {sshCapabilities?.pqCertSupported
+                          ? tr(
+                              'Hybrid ML-DSA-44 + Ed25519 für CA-Zertifikate (Zielserver benötigen OpenSSH ≥ 10.6p2).',
+                              'Hybrid ML-DSA-44 + Ed25519 for CA certificates (target servers require OpenSSH ≥ 10.6p2).'
+                            )
+                          : tr(
+                              `Benötigt OpenSSH ≥ 10.6p2 auf diesem Server (erkannt: ${sshCapabilities?.sshVersion || 'nicht verfügbar'}).`,
+                              `Requires OpenSSH ≥ 10.6p2 on this server (detected: ${sshCapabilities?.sshVersion || 'unavailable'}).`
+                            )}
+                      </p>
+                    </div>
+                  </label>
+                </div>
               </div>
 
               <div>

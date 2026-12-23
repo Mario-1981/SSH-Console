@@ -54,6 +54,7 @@ import type {
   ExecutionLog,
   ShareableUser,
   SshCommand,
+  SshPqCapabilities,
   SsoLogoutAction,
   User,
   UserCertificate,
@@ -98,6 +99,7 @@ export default function App() {
   const [loading, setLoading] = useState(true);
   const [initialized, setInitialized] = useState(false);
   const [opensshAvailable, setOpensshAvailable] = useState(false);
+  const [sshCapabilities, setSshCapabilities] = useState<SshPqCapabilities | null>(null);
   const [settings, setSettings] = useState<AppSettings>({
     instanceName: 'SSH Console',
     initializedAt: null,
@@ -264,6 +266,7 @@ export default function App() {
       setInitialized(status.initialized);
       setSettings(status.settings);
       setOpensshAvailable(status.opensshAvailable);
+      setSshCapabilities(status.sshCapabilities ?? null);
       setUser(status.user);
       if (status.user) {
         if (status.user.mustSetupTwoFactor || status.user.mustSetupPasskey) {
@@ -281,6 +284,7 @@ export default function App() {
     setUnauthorizedHandler(() => {
       if (loggingOutRef.current) return;
       setUser(null);
+      setSshCapabilities(null);
       setShellMounted(false);
     });
     return () => setUnauthorizedHandler(null);
@@ -439,6 +443,13 @@ export default function App() {
     setRestoreNotice(null);
     setSuppressAutoSso(false);
     setUser(loggedInUser);
+    void api
+      .getStatus()
+      .then((s) => {
+        setOpensshAvailable(s.opensshAvailable);
+        setSshCapabilities(s.sshCapabilities ?? null);
+      })
+      .catch(() => {});
     if (loggedInUser.mustSetupTwoFactor || loggedInUser.mustSetupPasskey) {
       setActiveTab('account');
       return;
@@ -492,6 +503,7 @@ export default function App() {
     }
 
     setUser(null);
+    setSshCapabilities(null);
     setShellMounted(false);
     setCommands([]);
     setServers([]);
@@ -786,6 +798,7 @@ export default function App() {
                 users={shareableUsers}
                 certificates={certificates}
                 publicUrl={settings.publicUrl}
+                sshCapabilities={sshCapabilities}
                 onUpdateSettings={setSettings}
                 onRefresh={async () => {
                   const res = await api.listCertificates();
@@ -860,7 +873,7 @@ export default function App() {
             )}
 
             {effectiveTab === 'admin-ca' && user.role === 'admin' && (
-              <CaAdminView currentUser={user} />
+              <CaAdminView currentUser={user} sshCapabilities={sshCapabilities} />
             )}
 
             {effectiveTab === 'admin-auth' && user.role === 'admin' && (

@@ -7,6 +7,7 @@ import { createServer as createViteServer } from 'vite';
 import {
   deriveCertFileName,
   generateOpenSshKeypair,
+  normalizeSshKeyAlgorithm,
   isSignedBySameCa,
   isValidPrincipalToken,
   parseAndValidatePrincipals,
@@ -295,6 +296,9 @@ function serializeAdminAuthSettings(req: Request) {
       sshAvailable: caps.sshAvailable,
       sshVersion: caps.sshVersion,
       supportedPqKex: caps.supportedPqKex,
+      supportedPqSig: caps.supportedPqSig,
+      pqSigSupported: caps.pqSigSupported,
+      pqCertSupported: caps.pqCertSupported,
     },
     publicUrl: s.publicUrl || '',
     callbackUrl: getSsoCallbackUrl(req),
@@ -629,11 +633,24 @@ async function startServer() {
     const initialized = store.isInitialized();
     const token = extractSessionToken(req);
     const user = store.getUserBySessionToken(token);
+    const caps = getOpenSshPqCapabilities();
     res.json({
       initialized,
       settings: serializePublicSettings(),
       user: user ? sanitizeUser(user) : null,
       opensshAvailable: Boolean(findOpenSshBinary()),
+      ...(user
+        ? {
+            sshCapabilities: {
+              sshAvailable: caps.sshAvailable,
+              sshVersion: caps.sshVersion,
+              supportedPqKex: caps.supportedPqKex,
+              supportedPqSig: caps.supportedPqSig,
+              pqSigSupported: caps.pqSigSupported,
+              pqCertSupported: caps.pqCertSupported,
+            },
+          }
+        : {}),
     });
   });
 
@@ -2725,12 +2742,13 @@ async function startServer() {
     requireSecurityCompliant,
     requireAdmin,
     (req: AuthedRequest, res: Response) => {
-      const { name, description, passphrase, storePassphrase, overwrite } = req.body ?? {};
+      const { name, description, passphrase, storePassphrase, overwrite, algorithm } = req.body ?? {};
       const cleanName =
         typeof name === 'string' && name.trim()
           ? name.trim().slice(0, 64)
           : `${req.user!.username}-ca`;
       const cleanPassphrase = typeof passphrase === 'string' ? passphrase : '';
+      const keyAlgorithm = normalizeSshKeyAlgorithm(algorithm);
 
       if (cleanPassphrase.length === 0) {
         res.status(400).json({
@@ -2756,6 +2774,8 @@ async function startServer() {
         const generated = generateOpenSshKeypair({
           keyId: cleanName,
           passphrase: cleanPassphrase,
+          algorithm: keyAlgorithm,
+          requireCertSupport: keyAlgorithm === 'mldsa44-ed25519',
         });
         const metadata = validateAndParseCertificateBundle(
           generated.privateKey,
@@ -3413,11 +3433,13 @@ async function startServer() {
     requireSecurityCompliant,
     requirePermission('generateTestCertificates'),
     (req: AuthedRequest, res) => {
-      const { keyId, passphrase } = req.body ?? {};
+      const { keyId, passphrase, algorithm } = req.body ?? {};
+      const keyAlgorithm = normalizeSshKeyAlgorithm(algorithm);
+      const defaultSuffix = keyAlgorithm === 'mldsa44-ed25519' ? 'mldsa44-ed25519' : 'ed25519';
       const cleanKeyId =
         typeof keyId === 'string' && keyId.trim()
           ? keyId.trim().slice(0, 64)
-          : `${req.user!.username}-ed25519`;
+          : `${req.user!.username}-${defaultSuffix}`;
       const cleanPassphrase = typeof passphrase === 'string' ? passphrase : '';
 
       if (
@@ -3441,6 +3463,7 @@ async function startServer() {
         const generated = generateOpenSshKeypair({
           keyId: cleanKeyId,
           passphrase: cleanPassphrase || undefined,
+          algorithm: keyAlgorithm,
         });
         res.json(generated);
       } catch (err) {

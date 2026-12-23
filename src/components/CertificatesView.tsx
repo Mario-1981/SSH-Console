@@ -33,6 +33,8 @@ import type {
   AssignedSigningCa,
   CertificateAuthority,
   ShareableUser,
+  SshKeyAlgorithm,
+  SshPqCapabilities,
   User,
   UserCertificate,
 } from '../types';
@@ -42,6 +44,7 @@ interface CertificatesViewProps {
   users: ShareableUser[];
   certificates: UserCertificate[];
   publicUrl?: string;
+  sshCapabilities?: SshPqCapabilities | null;
   onUpdateSettings?: (settings: AppSettings) => void;
   onRefresh: () => Promise<void>;
 }
@@ -86,6 +89,7 @@ export function CertificatesView({
   users,
   certificates,
   publicUrl = '',
+  sshCapabilities,
   onUpdateSettings,
   onRefresh,
 }: CertificatesViewProps) {
@@ -119,6 +123,7 @@ export function CertificatesView({
   // Generate certificate modal state
   const [showGenerateModal, setShowGenerateModal] = useState(false);
   const [genName, setGenName] = useState('');
+  const [genAlgorithm, setGenAlgorithm] = useState<SshKeyAlgorithm>('ed25519');
   const [genPassphrase, setGenPassphrase] = useState('');
   const [genPassphraseConfirm, setGenPassphraseConfirm] = useState('');
   const [genStorePassphrase, setGenStorePassphrase] = useState(false);
@@ -375,7 +380,7 @@ export function CertificatesView({
         loaded++;
       } else if (
         lower.endsWith('.pub') ||
-        /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)/.test(text.trim())
+        /^(ssh-ed25519|ssh-mldsa44-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)/.test(text.trim())
       ) {
         setPubFile(file.name);
         setPubContent(text);
@@ -446,6 +451,7 @@ export function CertificatesView({
     setError(null);
     setSuccess(null);
     setGenError(null);
+    setGenAlgorithm('ed25519');
     setGenName(`${user.username}-ed25519`);
     setGenPassphrase('');
     setGenPassphraseConfirm('');
@@ -457,11 +463,28 @@ export function CertificatesView({
   function closeGenerateModal() {
     if (generating) return;
     setShowGenerateModal(false);
+    setGenAlgorithm('ed25519');
     setGenPassphrase('');
     setGenPassphraseConfirm('');
     setGenStorePassphrase(false);
     setGenError(null);
     setGenConfirmOverwrite(false);
+  }
+
+  function handleGenAlgorithmChange(nextAlgo: SshKeyAlgorithm) {
+    setGenAlgorithm(nextAlgo);
+    setGenConfirmOverwrite(false);
+    const prevDefault =
+      genAlgorithm === 'mldsa44-ed25519'
+        ? `${user.username}-mldsa44-ed25519`
+        : `${user.username}-ed25519`;
+    const nextDefault =
+      nextAlgo === 'mldsa44-ed25519'
+        ? `${user.username}-mldsa44-ed25519`
+        : `${user.username}-ed25519`;
+    if (!genName.trim() || genName.trim() === prevDefault) {
+      setGenName(nextDefault);
+    }
   }
 
   async function handleGenerateCertificateSubmit(e: React.FormEvent) {
@@ -498,7 +521,11 @@ export function CertificatesView({
       return;
     }
 
-    const cleanName = genName.trim() || `${user.username}-ed25519`;
+    const defaultGenName =
+      genAlgorithm === 'mldsa44-ed25519'
+        ? `${user.username}-mldsa44-ed25519`
+        : `${user.username}-ed25519`;
+    const cleanName = genName.trim() || defaultGenName;
     const existingOwnCert = canUpload
       ? certificates.find(
           (c) => c.userId === user.id && c.name.trim().toLowerCase() === cleanName.toLowerCase()
@@ -517,10 +544,16 @@ export function CertificatesView({
     try {
       const generated = await api.generateTestCertificate({
         keyId: cleanName,
+        algorithm: genAlgorithm,
         ...(passToUse ? { passphrase: passToUse } : {}),
       });
 
       setLastGeneratedBundle(generated);
+
+      const algoLabelDe =
+        genAlgorithm === 'mldsa44-ed25519' ? 'ssh-mldsa44-ed25519 (PQ-Hybrid)' : 'Ed25519';
+      const algoLabelEn =
+        genAlgorithm === 'mldsa44-ed25519' ? 'ssh-mldsa44-ed25519 (PQ hybrid)' : 'Ed25519';
 
       if (canUpload) {
         const saved = await api.uploadCertificate({
@@ -550,28 +583,29 @@ export function CertificatesView({
         setSuccess(
           saved.replaced
             ? tr(
-                `Bestehendes Zertifikat „${saved.certificate.name}“ wurde mit einem neu erzeugten Ed25519-Schlüsselpaar (zertifikat, zertifikat.pub)${passNoteDe} überschrieben.`,
-                `Existing certificate "${saved.certificate.name}" has been replaced with a newly generated Ed25519 keypair (zertifikat, zertifikat.pub)${passNoteEn}.`
+                `Bestehendes Zertifikat „${saved.certificate.name}“ wurde mit einem neu erzeugten ${algoLabelDe}-Schlüsselpaar (zertifikat, zertifikat.pub)${passNoteDe} überschrieben.`,
+                `Existing certificate "${saved.certificate.name}" has been replaced with a newly generated ${algoLabelEn} keypair (zertifikat, zertifikat.pub)${passNoteEn}.`
               )
             : tr(
-                `Zertifikat „${saved.certificate.name}“ (zertifikat, zertifikat.pub)${passNoteDe} wurde erzeugt, kryptografisch verifiziert und sofort gespeichert — es kann jetzt im Dashboard und in der SSH-Shell ausgewählt werden.`,
-                `Certificate "${saved.certificate.name}" (zertifikat, zertifikat.pub)${passNoteEn} was generated, cryptographically verified, and saved immediately — it is now available in the Dashboard and SSH Shell.`
+                `Zertifikat „${saved.certificate.name}“ (${algoLabelDe}, zertifikat, zertifikat.pub)${passNoteDe} wurde erzeugt, kryptografisch verifiziert und sofort gespeichert — es kann jetzt im Dashboard und in der SSH-Shell ausgewählt werden.`,
+                `Certificate "${saved.certificate.name}" (${algoLabelEn}, zertifikat, zertifikat.pub)${passNoteEn} was generated, cryptographically verified, and saved immediately — it is now available in the Dashboard and SSH Shell.`
               )
         );
       } else {
         setSuccess(
           tr(
             passToUse
-              ? 'Passwortgeschütztes Zertifikat (zertifikat, zertifikat.pub) wurde erzeugt und steht unten zum lokalen Download bereit. Das Speichern auf dem Server ist für Ihre Benutzergruppe deaktiviert.'
-              : 'Zertifikat (zertifikat, zertifikat.pub) wurde ohne Passwort erzeugt und steht unten zum lokalen Download bereit. Das Speichern auf dem Server ist für Ihre Benutzergruppe deaktiviert.',
+              ? `Passwortgeschütztes ${algoLabelDe}-Schlüsselpaar (zertifikat, zertifikat.pub) wurde erzeugt und steht unten zum lokalen Download bereit. Das Speichern auf dem Server ist für Ihre Benutzergruppe deaktiviert.`
+              : `${algoLabelDe}-Schlüsselpaar (zertifikat, zertifikat.pub) wurde ohne Passwort erzeugt und steht unten zum lokalen Download bereit. Das Speichern auf dem Server ist für Ihre Benutzergruppe deaktiviert.`,
             passToUse
-              ? 'Passphrase-protected certificate (zertifikat, zertifikat.pub) was generated and is ready for local download below. Saving certificates on the server is disabled for your user group.'
-              : 'Certificate (zertifikat, zertifikat.pub) was generated without a passphrase and is ready for local download below. Saving certificates on the server is disabled for your user group.'
+              ? `Passphrase-protected ${algoLabelEn} keypair (zertifikat, zertifikat.pub) was generated and is ready for local download below. Saving certificates on the server is disabled for your user group.`
+              : `${algoLabelEn} keypair (zertifikat, zertifikat.pub) was generated without a passphrase and is ready for local download below. Saving certificates on the server is disabled for your user group.`
           )
         );
       }
 
       setShowGenerateModal(false);
+      setGenAlgorithm('ed25519');
       setGenPassphrase('');
       setGenPassphraseConfirm('');
       setGenStorePassphrase(false);
@@ -1255,7 +1289,7 @@ export function CertificatesView({
         loaded++;
       } else if (
         lower.endsWith('.pub') ||
-        /^(ssh-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)/.test(text.trim())
+        /^(ssh-ed25519|ssh-mldsa44-ed25519|ssh-rsa|ecdsa-sha2-|sk-ssh-)/.test(text.trim())
       ) {
         setEditPubFile(file.name);
         setEditPubContent(text);
@@ -1442,7 +1476,11 @@ export function CertificatesView({
         (c) => c.userId === user.id && c.name.trim().toLowerCase() === normalizedTargetName
       )
     : undefined;
-  const effectiveGenName = genName.trim() || `${user.username}-ed25519`;
+  const effectiveGenName =
+    genName.trim() ||
+    (genAlgorithm === 'mldsa44-ed25519'
+      ? `${user.username}-mldsa44-ed25519`
+      : `${user.username}-ed25519`);
   const matchingGenCert = canUpload
     ? certificates.find(
         (c) => c.userId === user.id && c.name.trim().toLowerCase() === effectiveGenName.toLowerCase()
@@ -3774,7 +3812,7 @@ export function CertificatesView({
               <div className="flex items-center gap-2">
                 <Wand2 className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0" />
                 <h2 id="generate-cert-modal-title" className="font-display text-base font-semibold text-slate-900 dark:text-slate-100">
-                  {tr('Zertifikat erzeugen (Ed25519)', 'Generate Certificate (Ed25519)')}
+                  {tr('Schlüsselpaar erzeugen', 'Generate Keypair')}
                 </h2>
               </div>
               <button
@@ -3790,10 +3828,15 @@ export function CertificatesView({
 
             <div className="p-5 space-y-4">
               <p className="text-xs text-slate-600 dark:text-slate-400">
-                {tr(
-                  'Erzeugt ein neues Ed25519-Schlüsselpaar (zertifikat und zertifikat.pub).',
-                  'Generates a new Ed25519 keypair (zertifikat and zertifikat.pub).'
-                )}
+                {genAlgorithm === 'mldsa44-ed25519'
+                  ? tr(
+                      'Erzeugt ein neues hybrides Post-Quantum-Schlüsselpaar (ssh-mldsa44-ed25519: ML-DSA-44 + Ed25519, zertifikat und zertifikat.pub).',
+                      'Generates a new hybrid post-quantum keypair (ssh-mldsa44-ed25519: ML-DSA-44 + Ed25519, zertifikat and zertifikat.pub).'
+                    )
+                  : tr(
+                      'Erzeugt ein neues Ed25519-Schlüsselpaar (zertifikat und zertifikat.pub).',
+                      'Generates a new Ed25519 keypair (zertifikat and zertifikat.pub).'
+                    )}
               </p>
 
               {genError && (
@@ -3816,7 +3859,11 @@ export function CertificatesView({
                     setGenConfirmOverwrite(false);
                   }}
                   maxLength={64}
-                  placeholder={`${user.username}-ed25519`}
+                  placeholder={
+                    genAlgorithm === 'mldsa44-ed25519'
+                      ? `${user.username}-mldsa44-ed25519`
+                      : `${user.username}-ed25519`
+                  }
                   className={`w-full px-3 py-2 text-sm border rounded-md focus:outline-none focus:ring-2 ${
                     matchingGenCert
                       ? 'border-amber-400 dark:border-amber-700/80 bg-amber-50/40 dark:bg-amber-950/30 focus:ring-amber-500'
@@ -3834,6 +3881,88 @@ export function CertificatesView({
                     </span>
                   </p>
                 )}
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  {tr('Schlüsselalgorithmus', 'Key Algorithm')}
+                </span>
+                <div className="grid grid-cols-1 gap-2">
+                  <label
+                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-xs cursor-pointer transition-colors ${
+                      genAlgorithm === 'ed25519'
+                        ? 'border-blue-600 dark:border-blue-500 bg-blue-50/50 dark:bg-blue-950/30'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="gen-cert-algo"
+                      value="ed25519"
+                      checked={genAlgorithm === 'ed25519'}
+                      onChange={() => handleGenAlgorithmChange('ed25519')}
+                      className="mt-0.5 text-blue-700 focus:ring-blue-600 cursor-pointer"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">
+                        <span className="font-mono">ssh-ed25519</span>{' '}
+                        <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          ({tr('Standard', 'Default')})
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        {tr(
+                          'Maximal kompatibel mit allen SSH-Servern.',
+                          'Maximum compatibility with all SSH servers.'
+                        )}
+                      </p>
+                    </div>
+                  </label>
+
+                  <label
+                    className={`flex items-start gap-2.5 p-2.5 rounded-md border text-xs transition-colors ${
+                      !sshCapabilities?.pqSigSupported
+                        ? 'border-slate-200 dark:border-slate-800 bg-slate-100/70 dark:bg-slate-900/60 opacity-65 cursor-not-allowed'
+                        : genAlgorithm === 'mldsa44-ed25519'
+                        ? 'border-blue-600 dark:border-blue-500 bg-blue-50/50 dark:bg-blue-950/30 cursor-pointer'
+                        : 'border-slate-200 dark:border-slate-800 bg-slate-50/50 dark:bg-slate-800/40 hover:border-slate-300 dark:hover:border-slate-700 cursor-pointer'
+                    }`}
+                  >
+                    <input
+                      type="radio"
+                      name="gen-cert-algo"
+                      value="mldsa44-ed25519"
+                      disabled={!sshCapabilities?.pqSigSupported}
+                      checked={genAlgorithm === 'mldsa44-ed25519'}
+                      onChange={() => handleGenAlgorithmChange('mldsa44-ed25519')}
+                      className="mt-0.5 text-blue-700 focus:ring-blue-600 cursor-pointer disabled:cursor-not-allowed"
+                    />
+                    <div className="min-w-0">
+                      <div className="font-medium text-slate-900 dark:text-slate-100">
+                        <span className="font-mono">ssh-mldsa44-ed25519</span>{' '}
+                        <span className="text-[11px] font-normal text-slate-500 dark:text-slate-400">
+                          ({tr('Optional · Post-Quantum', 'Optional · Post-Quantum')})
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                        {sshCapabilities?.pqSigSupported
+                          ? sshCapabilities.pqCertSupported
+                            ? tr(
+                                'Hybrid ML-DSA-44 + Ed25519 für Host-/User-Keys & Zertifikate (Zielserver benötigen OpenSSH ≥ 10.6 / 10.6p2).',
+                                'Hybrid ML-DSA-44 + Ed25519 for host/user keys & certificates (target servers require OpenSSH ≥ 10.6 / 10.6p2).'
+                              )
+                            : tr(
+                                'Hybrid ML-DSA-44 + Ed25519 für User-Keys (Zertifikate ab OpenSSH 10.6p2).',
+                                'Hybrid ML-DSA-44 + Ed25519 for user keys (certificates require OpenSSH 10.6p2+).'
+                              )
+                          : tr(
+                              `Benötigt OpenSSH ≥ 10.6 auf diesem Server (erkannt: ${sshCapabilities?.sshVersion || 'nicht verfügbar'}).`,
+                              `Requires OpenSSH ≥ 10.6 on this server (detected: ${sshCapabilities?.sshVersion || 'unavailable'}).`
+                            )}
+                      </p>
+                    </div>
+                  </label>
+                </div>
               </div>
 
               <div>

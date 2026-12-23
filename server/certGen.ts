@@ -1,9 +1,10 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
+import { getOpenSshPqCapabilities } from './sshRunner.ts';
 
 const require = createRequire(import.meta.url);
 const bcryptPbkdf = require('bcrypt-pbkdf') as {
@@ -186,25 +187,104 @@ function buildOpenSshPrivateKey(
   return `-----BEGIN OPENSSH PRIVATE KEY-----\n${wrapped}\n-----END OPENSSH PRIVATE KEY-----\n`;
 }
 
+export type SshKeyAlgorithm = 'ed25519' | 'mldsa44-ed25519';
+
+export function normalizeSshKeyAlgorithm(raw: unknown): SshKeyAlgorithm {
+  if (typeof raw === 'string') {
+    const clean = raw.trim().toLowerCase();
+    if (clean === 'mldsa44-ed25519' || clean === 'ssh-mldsa44-ed25519') {
+      return 'mldsa44-ed25519';
+    }
+  }
+  return 'ed25519';
+}
+
 export interface GeneratedOpenSshKeypair {
   privateKey: string;
   publicKey: string;
+  algorithm: string;
 }
 
 /**
- * Generates an OpenSSH Ed25519 keypair (zertifikat + zertifikat.pub) without a CA certificate.
- * If a non-empty passphrase is provided, the private key is encrypted using standard
- * OpenSSH v1 format (aes256-ctr + bcrypt KDF, 16 rounds).
+ * Generates an OpenSSH keypair (zertifikat + zertifikat.pub) without a CA certificate.
+ * - Default ('ed25519'): fast native Ed25519 generation (aes256-ctr + bcrypt KDF when passphrase set).
+ * - Optional ('mldsa44-ed25519'): Hybrid Post-Quantum ML-DSA-44 + Ed25519 via OpenSSH >= 10.6 ssh-keygen
+ *   (requires OpenSSH >= 10.6p2 when generating a CA key for signing certificates).
  */
 export function generateOpenSshKeypair(params: {
   keyId: string;
   passphrase?: string;
+  algorithm?: SshKeyAlgorithm;
+  requireCertSupport?: boolean;
 }): GeneratedOpenSshKeypair {
+  const algo = normalizeSshKeyAlgorithm(params.algorithm);
+  const comment = `${params.keyId}@trixiessh`;
+
+  if (algo === 'mldsa44-ed25519') {
+    const caps = getOpenSshPqCapabilities();
+    if (!caps.sshAvailable || !caps.pqSigSupported) {
+      throw new Error(
+        `Der Post-Quantum-Signaturalgorithmus ssh-mldsa44-ed25519 erfordert lokal installiertes OpenSSH >= 10.6 (aktuell erkannt: ${caps.sshVersion || 'nicht installiert'}).`
+      );
+    }
+    if (params.requireCertSupport && !caps.pqCertSupported) {
+      throw new Error(
+        `CA-Signaturen und Zertifikate mit ssh-mldsa44-ed25519 erfordern OpenSSH >= 10.6p2 (aktuell erkannt: ${caps.sshVersion || 'nicht installiert'}).`
+      );
+    }
+    const keygenBin = findSshKeygenBinary();
+    if (!keygenBin) {
+      throw new Error('ssh-keygen wurde auf diesem Server nicht gefunden.');
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'trixiessh-keygen-'));
+    fs.chmodSync(tmpDir, 0o700);
+    const keyPath = path.join(tmpDir, 'key');
+    const pubPath = `${keyPath}.pub`;
+    try {
+      execFileSync(
+        keygenBin,
+        ['-q', '-t', 'mldsa44-ed25519', '-N', params.passphrase || '', '-C', comment, '-f', keyPath],
+        {
+          timeout: 15_000,
+          stdio: ['ignore', 'pipe', 'pipe'],
+          env: { PATH: '/usr/bin:/bin:/usr/local/bin', HOME: tmpDir },
+        }
+      );
+      const privateKey = fs.readFileSync(keyPath, 'utf8');
+      const publicKey = fs.readFileSync(pubPath, 'utf8');
+      return {
+        privateKey,
+        publicKey,
+        algorithm: 'ssh-mldsa44-ed25519',
+      };
+    } catch (err: unknown) {
+      const e = err as { stderr?: string | Buffer; message?: string };
+      const detail = (e.stderr?.toString() || e.message || '').trim();
+      throw new Error(
+        `ssh-mldsa44-ed25519 Schlüssel konnte nicht erzeugt werden: ${detail || 'ssh-keygen fehlgeschlagen.'}`
+      );
+    } finally {
+      try {
+        if (fs.existsSync(keyPath)) {
+          const size = fs.statSync(keyPath).size;
+          fs.writeFileSync(keyPath, Buffer.alloc(Math.max(size, 64), 0));
+        }
+      } catch {
+        // ignore wipe error
+      }
+      try {
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+      } catch {
+        // ignore cleanup error
+      }
+    }
+  }
+
   const userKp = crypto.generateKeyPairSync('ed25519');
   const userRaw = extractEd25519Raw(userKp);
   const userPubBlob = buildEd25519PubBlob(userRaw.pub32);
 
-  const comment = `${params.keyId}@trixiessh`;
   const privateKey = buildOpenSshPrivateKey(
     userRaw.pub32,
     userRaw.priv32,
@@ -216,6 +296,7 @@ export function generateOpenSshKeypair(params: {
   return {
     privateKey,
     publicKey,
+    algorithm: 'ssh-ed25519',
   };
 }
 
@@ -684,6 +765,8 @@ function mapPubAlgoToCertAlgo(pubType: string): string {
   switch (pubType) {
     case 'ssh-ed25519':
       return 'ssh-ed25519-cert-v01@openssh.com';
+    case 'ssh-mldsa44-ed25519':
+      return 'ssh-mldsa44-ed25519-cert-v01@openssh.com';
     case 'ssh-rsa':
       return 'ssh-rsa-cert-v01@openssh.com';
     case 'ecdsa-sha2-nistp256':

@@ -1203,26 +1203,57 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
               </span>
             </div>
             {sshCapabilities.sshAvailable && (
-              <div className="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-400">
-                <span>{tr('Erkannte PQ-KEX-Verfahren:', 'Detected PQ KEX algorithms:')}</span>
-                {sshCapabilities.supportedPqKex.length > 0 ? (
-                  sshCapabilities.supportedPqKex.map((alg) => (
-                    <code
-                      key={alg}
-                      className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300 font-mono text-[11px]"
-                    >
-                      {alg}
-                    </code>
-                  ))
-                ) : (
-                  <span className="text-amber-700 dark:text-amber-400 font-medium">
-                    {tr(
-                      'Keine PQ-KEX-Verfahren erkannt (OpenSSH >= 9.0 für sntrup761 bzw. >= 9.9 für ML-KEM-768 erforderlich).',
-                      'No PQ KEX algorithms detected (requires OpenSSH >= 9.0 for sntrup761 or >= 9.9 for ML-KEM-768).'
-                    )}
-                  </span>
-                )}
-              </div>
+              <>
+                <div className="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-400">
+                  <span>{tr('Erkannte PQ-KEX-Verfahren:', 'Detected PQ KEX algorithms:')}</span>
+                  {sshCapabilities.supportedPqKex.length > 0 ? (
+                    sshCapabilities.supportedPqKex.map((alg) => (
+                      <code
+                        key={alg}
+                        className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300 font-mono text-[11px]"
+                      >
+                        {alg}
+                      </code>
+                    ))
+                  ) : (
+                    <span className="text-amber-700 dark:text-amber-400 font-medium">
+                      {tr(
+                        'Keine PQ-KEX-Verfahren erkannt (OpenSSH >= 9.0 für sntrup761 bzw. >= 9.9 für ML-KEM-768 erforderlich).',
+                        'No PQ KEX algorithms detected (requires OpenSSH >= 9.0 for sntrup761 or >= 9.9 for ML-KEM-768).'
+                      )}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-slate-600 dark:text-slate-400">
+                  <span>{tr('PQ-Signaturen (optional):', 'PQ Signatures (optional):')}</span>
+                  {sshCapabilities.pqSigSupported ? (
+                    <>
+                      <code className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-300 font-mono text-[11px]">
+                        ssh-mldsa44-ed25519
+                      </code>
+                      <span className="text-emerald-700 dark:text-emerald-400 font-medium">
+                        {sshCapabilities.pqCertSupported
+                          ? tr(
+                              'Host-, User-Keys & CA-Zertifikate aktiv (OpenSSH ≥ 10.6p2)',
+                              'Host/User keys & CA certificates active (OpenSSH ≥ 10.6p2)'
+                            )
+                          : tr(
+                              'Host- & User-Keys aktiv (CA-Zertifikate ab OpenSSH 10.6p2)',
+                              'Host & User keys active (CA certificates require OpenSSH 10.6p2+)'
+                            )}
+                      </span>
+                    </>
+                  ) : (
+                    <span className="text-slate-500 dark:text-slate-400">
+                      {tr(
+                        'Nicht aktiv — ssh-mldsa44-ed25519 wird automatisch freigeschaltet, sobald lokal OpenSSH ≥ 10.6 (Host-/User-Keys) bzw. ≥ 10.6p2 (CA & Zertifikate) installiert ist (im Docker-Image enthalten).',
+                        'Inactive — ssh-mldsa44-ed25519 unlocks automatically once OpenSSH ≥ 10.6 (host/user keys) or ≥ 10.6p2 (CA & certificates) is installed locally (included in the Docker image).'
+                      )}
+                    </span>
+                  )}
+                </div>
+              </>
             )}
           </div>
         )}
@@ -1233,14 +1264,14 @@ export function AuthSecurityAdminView({ onSettingsUpdated }: AuthSecurityAdminVi
           <div className="space-y-1 leading-relaxed">
             <p className="font-medium text-blue-950 dark:text-blue-100">
               {tr(
-                'OpenSSH-Zertifikate & Principals funktionieren uneingeschränkt',
-                'OpenSSH Certificates & Principals work without restriction'
+                'OpenSSH-Zertifikate, Principals & hybride PQ-Signaturen (ssh-mldsa44-ed25519)',
+                'OpenSSH Certificates, Principals & Hybrid PQ Signatures (ssh-mldsa44-ed25519)'
               )}
             </p>
             <p>
               {tr(
-                'Ja — alle CA-signierten Benutzerzertifikate (*-cert.pub), Principals (-n), Gültigkeitszeiträume und Auto-Renew arbeiten 100 % unverändert mit Post-Quantum-Verschlüsselung zusammen. Post-Quantum sichert den Schlüsselaustausch (KEX / Transport-Verschlüsselung) ab, während Zertifikats-Signaturen gemäß aktuellem OpenSSH-Standard klassisch (Ed25519/ECDSA/RSA) bleiben.',
-                'Yes — all CA-signed user certificates (*-cert.pub), principals (-n), validity windows, and auto-renew work 100% unchanged with Post-Quantum encryption. Post-Quantum secures the key exchange (KEX / transport layer), while certificate signatures remain classical (Ed25519/ECDSA/RSA) per current OpenSSH standards.'
+                'Alle CA-signierten Benutzerzertifikate (*-cert.pub), Principals (-n), Gültigkeitszeiträume und Auto-Renew arbeiten uneingeschränkt mit Post-Quantum-KEX zusammen. Mit OpenSSH ≥ 10.6p2 (im Docker-Image standardmäßig enthalten; bei .deb-Installationen automatisch ab System-OpenSSH 10.6p2) steht zusätzlich optional ssh-mldsa44-ed25519 (ML-DSA-44 + Ed25519) für Host-/User-Keys sowie CA-Zertifikate bereit.',
+                'All CA-signed user certificates (*-cert.pub), principals (-n), validity windows, and auto-renew work seamlessly with Post-Quantum KEX. With OpenSSH ≥ 10.6p2 (bundled in the Docker image; automatically enabled on .deb installs once host OpenSSH reaches 10.6p2), ssh-mldsa44-ed25519 (ML-DSA-44 + Ed25519) is also optionally available for host/user keys and CA certificates.'
               )}
             </p>
           </div>

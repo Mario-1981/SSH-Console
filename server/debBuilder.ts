@@ -25,7 +25,7 @@ function resolvePackageVersion(projectRoot: string): string {
   } catch {
     // ignore and use fallback
   }
-  return '1.3.8';
+  return '1.4.0';
 }
 
 function copyDirRecursive(src: string, dest: string, skipNames: Set<string> = new Set()) {

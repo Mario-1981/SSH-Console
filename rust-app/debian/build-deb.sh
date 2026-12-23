@@ -15,7 +15,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 RUST_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 DIST_DIR="${1:-${RUST_ROOT}/../dist}"
-DEFAULT_VERSION="1.3.8"
+DEFAULT_VERSION="1.4.0"
 if [ -f "${RUST_ROOT}/../VERSION" ]; then
   FILE_VERSION="$(tr -d '[:space:]' < "${RUST_ROOT}/../VERSION")"
   if [ -n "${FILE_VERSION}" ]; then

@@ -47,11 +47,52 @@ const CLASSICAL_FALLBACK_KEX_ALGORITHMS = [
   'diffie-hellman-group18-sha512',
 ] as const;
 
+const PREFERRED_PQ_SIG_ALGORITHMS = ['ssh-mldsa44-ed25519'] as const;
+const PQ_CERT_ALGORITHM = 'ssh-mldsa44-ed25519-cert-v01@openssh.com';
+
 export interface OpenSshPqCapabilities {
   sshAvailable: boolean;
   sshVersion: string;
   supportedPqKex: string[];
   supportedClassicalFallback: string[];
+  supportedPqSig: string[];
+  pqSigSupported: boolean;
+  pqCertSupported: boolean;
+}
+
+export function isOpenSshVersionAtLeast(
+  versionStr: string,
+  reqMajor: number,
+  reqMinor: number,
+  reqPatch = 0
+): boolean {
+  const m = /OpenSSH_(\d+)\.(\d+)(?:p(\d+))?/i.exec(versionStr || '');
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  const patch = m[3] !== undefined ? Number(m[3]) : null;
+  if (major !== reqMajor) return major > reqMajor;
+  if (minor !== reqMinor) return minor > reqMinor;
+  if (patch === null) return true; // OpenBSD base release (e.g. OpenSSH_10.6)
+  return patch >= reqPatch;
+}
+
+function queryOpenSshList(sshBinary: string, queryType: string): Set<string> {
+  try {
+    const out = execFileSync(sshBinary, ['-Q', queryType], {
+      timeout: 3000,
+      stdio: ['ignore', 'pipe', 'pipe'],
+      encoding: 'utf8',
+    });
+    return new Set(
+      out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter(Boolean)
+    );
+  } catch {
+    return new Set();
+  }
 }
 
 let cachedPqCapabilities: OpenSshPqCapabilities | null = null;
@@ -65,6 +106,9 @@ export function getOpenSshPqCapabilities(): OpenSshPqCapabilities {
       sshVersion: '',
       supportedPqKex: [],
       supportedClassicalFallback: [],
+      supportedPqSig: [],
+      pqSigSupported: false,
+      pqCertSupported: false,
     };
     return cachedPqCapabilities;
   }
@@ -84,33 +128,33 @@ export function getOpenSshPqCapabilities(): OpenSshPqCapabilities {
     sshVersion = combined.split(/\r?\n/)[0] || '';
   }
 
-  let availableKex = new Set<string>();
-  try {
-    const out = execFileSync(sshBinary, ['-Q', 'kex'], {
-      timeout: 3000,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      encoding: 'utf8',
-    });
-    availableKex = new Set(
-      out
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter(Boolean)
-    );
-  } catch {
-    availableKex = new Set();
-  }
+  const availableKex = queryOpenSshList(sshBinary, 'kex');
+  const availableSig = queryOpenSshList(sshBinary, 'sig');
+  const availableKey = queryOpenSshList(sshBinary, 'key');
+  const availableKeyCert = queryOpenSshList(sshBinary, 'key-cert');
 
   const supportedPqKex = PREFERRED_PQ_KEX_ALGORITHMS.filter((alg) => availableKex.has(alg));
   const supportedClassicalFallback = CLASSICAL_FALLBACK_KEX_ALGORITHMS.filter((alg) =>
     availableKex.has(alg)
   );
+  const supportedPqSig = PREFERRED_PQ_SIG_ALGORITHMS.filter(
+    (alg) => availableSig.has(alg) || availableKey.has(alg)
+  );
+  const pqSigSupported = supportedPqSig.includes('ssh-mldsa44-ed25519');
+  const hasCertKeyType =
+    availableKeyCert.has(PQ_CERT_ALGORITHM) || availableKey.has(PQ_CERT_ALGORITHM);
+  // OpenSSH 10.6 enabled ssh-mldsa44-ed25519 for host/user keys; 10.6p2 enabled it for CA/certificates
+  const pqCertSupported =
+    pqSigSupported && hasCertKeyType && isOpenSshVersionAtLeast(sshVersion, 10, 6, 2);
 
   cachedPqCapabilities = {
     sshAvailable: true,
     sshVersion,
     supportedPqKex,
     supportedClassicalFallback,
+    supportedPqSig,
+    pqSigSupported,
+    pqCertSupported,
   };
   return cachedPqCapabilities;
 }
