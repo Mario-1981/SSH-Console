@@ -131,7 +131,7 @@ cd rust-app
 | Workflow | Trigger | Purpose |
 | --- | --- | --- |
 | [`.github/workflows/release-docker.yml`](./.github/workflows/release-docker.yml) | Push to `main`/`master`, `v*` tags, manual | Builds & publishes multi-arch Alpine Linux Docker images (`linux/amd64`, plus `linux/arm64` on `v*` tags or manual selection) to GHCR |
-| [`.github/workflows/release-deb.yml`](./.github/workflows/release-deb.yml) | `v*` tags, manual | Builds cross-distro Debian/Ubuntu `.deb` packages (`amd64` static + `all`) and attaches them to a GitHub Release |
+| [`.github/workflows/release-deb.yml`](./.github/workflows/release-deb.yml) | Push to `main`/`master`, `v*` tags, manual | Automatically bumps SemVer (`Major.Minor.Patch`), builds cross-distro Debian/Ubuntu `.deb` packages (`amd64` static + `all`), and publishes them as a GitHub Release |
 | [`.github/workflows/pages.yml`](./.github/workflows/pages.yml) | Changes in `docs/`, manual | Builds & deploys the bilingual `/docs` site to **GitHub Pages** |
 
 To enable the hosted documentation in your fork/repository, open **Settings → Pages → Build and deployment → Source** and select **GitHub Actions**.

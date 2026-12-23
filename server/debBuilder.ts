@@ -11,8 +11,22 @@ export interface BuiltDebPackage {
 }
 
 const PACKAGE_NAME = 'ssh-console';
-const PACKAGE_VERSION = (process.env.DEB_VERSION || '1.0.0').replace(/^v/, '').trim() || '1.0.0';
 const PACKAGE_ARCH = 'all';
+
+function resolvePackageVersion(projectRoot: string): string {
+  const fromEnv = (process.env.DEB_VERSION || '').replace(/^v/, '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const versionFile = path.join(projectRoot, 'VERSION');
+    if (fs.existsSync(versionFile)) {
+      const fromFile = fs.readFileSync(versionFile, 'utf8').replace(/^v/, '').trim();
+      if (/^\d+\.\d+\.\d+$/.test(fromFile)) return fromFile;
+    }
+  } catch {
+    // ignore and use fallback
+  }
+  return '1.3.8';
+}
 
 function copyDirRecursive(src: string, dest: string, skipNames: Set<string> = new Set()) {
   fs.mkdirSync(dest, { recursive: true, mode: 0o755 });
@@ -71,9 +85,10 @@ export function buildDebianPackage(projectRoot: string, rustAppDir: string): Bui
   }
 
   const distDir = ensureFrontendDist(projectRoot);
+  const packageVersion = resolvePackageVersion(projectRoot);
   const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'ssh-console-deb-'));
   const stageDir = path.join(tmpBase, 'pkg');
-  const fileName = `${PACKAGE_NAME}_${PACKAGE_VERSION}_${PACKAGE_ARCH}.deb`;
+  const fileName = `${PACKAGE_NAME}_${packageVersion}_${PACKAGE_ARCH}.deb`;
   const outDebPath = path.join(tmpBase, fileName);
 
   try {
@@ -213,7 +228,7 @@ if [ "$1" = "configure" ]; then
 
   echo ""
   echo "=============================================================="
-  echo " SSH Console ${PACKAGE_VERSION} erfolgreich installiert!"
+  echo " SSH Console ${packageVersion} erfolgreich installiert!"
   echo " Web-Oberflaeche: http://<Server-IP>:3000"
   echo " Konfiguration:   /etc/default/ssh-console"
   echo " Status pruefen:  sudo systemctl status ssh-console"
@@ -263,7 +278,7 @@ exit 0
     // 9. DEBIAN/control (kompatibel mit Debian 11/12/13, Ubuntu 20.04/22.04/24.04/25.04+ & Derivaten)
     const installedSizeKb = directorySizeKb(stageDir);
     const control = `Package: ${PACKAGE_NAME}
-Version: ${PACKAGE_VERSION}
+Version: ${packageVersion}
 Section: admin
 Priority: optional
 Architecture: ${PACKAGE_ARCH}
@@ -295,7 +310,7 @@ Description: SSH Console - SSH-Befehls-, Zertifikats- & BMC-Webkonsole
     const buffer = fs.readFileSync(outDebPath);
     return {
       fileName,
-      version: PACKAGE_VERSION,
+      version: packageVersion,
       architecture: PACKAGE_ARCH,
       buffer,
     };

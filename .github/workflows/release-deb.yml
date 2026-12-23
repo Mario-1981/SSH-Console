@@ -2,43 +2,161 @@ name: Build & Release Debian/Ubuntu Package (.deb)
 
 on:
   push:
+    branches:
+      - main
+      - master
     tags:
       - 'v*'
   workflow_dispatch:
     inputs:
-      version:
-        description: 'Paketversion (z. B. 1.0.0)'
+      bump:
+        description: 'Automatischer Versionssprung (patch = Bugfix, minor = neues Feature, major = Master-Release)'
         required: false
-        default: '1.0.0'
+        type: choice
+        default: 'patch'
+        options:
+          - 'patch'
+          - 'minor'
+          - 'major'
+      version:
+        description: 'Optional: Feste Paketversion ueberschreibt den automatischen Sprung (z. B. 1.4.0)'
+        required: false
+        default: ''
       create_release:
         description: 'Direkt als GitHub Release veroeffentlichen'
         required: false
         type: boolean
         default: true
 
+concurrency:
+  group: deb-release-${{ github.ref }}
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
 jobs:
   build-and-release:
+    if: github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip release]')
     runs-on: ubuntu-latest
     steps:
       - name: Repository auschecken
         uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
 
-      - name: Version bestimmen
+      - name: Version nach SemVer bestimmen (Major.Minor.Patch)
         id: meta
+        env:
+          INPUT_VERSION: ${{ github.event.inputs.version }}
+          INPUT_BUMP: ${{ github.event.inputs.bump }}
         run: |
+          set -euo pipefail
+
+          git fetch --tags --force >/dev/null 2>&1 || true
+
+          semver_gt() {
+            local a1 a2 a3 b1 b2 b3
+            IFS=. read -r a1 a2 a3 <<< "$1"
+            IFS=. read -r b1 b2 b3 <<< "$2"
+            if (( a1 != b1 )); then (( a1 > b1 )); return $?; fi
+            if (( a2 != b2 )); then (( a2 > b2 )); return $?; fi
+            (( a3 > b3 ))
+          }
+
+          tag_exists_on_other_commit() {
+            local ver="$1"
+            local ref commit
+            for ref in "refs/tags/v${ver}" "refs/tags/${ver}"; do
+              if git rev-parse -q --verify "${ref}" >/dev/null 2>&1; then
+                commit=$(git rev-list -n 1 "${ref}")
+                if [[ "${commit}" != "${GITHUB_SHA}" ]]; then
+                  return 0
+                fi
+              fi
+            done
+            return 1
+          }
+
+          LATEST_VER=$(git tag -l \
+            | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+$' \
+            | sed 's/^v//' \
+            | sort -V \
+            | tail -n 1 || true)
+
+          LATEST_TAG=""
+          if [[ -n "${LATEST_VER}" ]]; then
+            if git rev-parse -q --verify "refs/tags/v${LATEST_VER}" >/dev/null 2>&1; then
+              LATEST_TAG="v${LATEST_VER}"
+            elif git rev-parse -q --verify "refs/tags/${LATEST_VER}" >/dev/null 2>&1; then
+              LATEST_TAG="${LATEST_VER}"
+            fi
+          fi
+
+          FILE_VER=""
+          if [[ -f VERSION ]]; then
+            RAW_FILE_VER=$(tr -d '[:space:]' < VERSION)
+            RAW_FILE_VER="${RAW_FILE_VER#v}"
+            if [[ "${RAW_FILE_VER}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+              FILE_VER="${RAW_FILE_VER}"
+            fi
+          fi
+
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             RAW_TAG="${GITHUB_REF_NAME}"
             VERSION="${RAW_TAG#v}"
             TAG_NAME="${RAW_TAG}"
+          elif [[ "${GITHUB_EVENT_NAME}" == "workflow_dispatch" ]]; then
+            CLEAN_INPUT="${INPUT_VERSION#v}"
+            CLEAN_INPUT="${CLEAN_INPUT// /}"
+            if [[ -n "${CLEAN_INPUT}" ]]; then
+              VERSION="${CLEAN_INPUT}"
+            else
+              BASE_VER="${LATEST_VER:-${FILE_VER:-1.3.7}}"
+              IFS=. read -r MAJOR MINOR PATCH <<< "${BASE_VER}"
+              case "${INPUT_BUMP:-patch}" in
+                major) MAJOR=$((MAJOR + 1)); MINOR=0; PATCH=0 ;;
+                minor) MINOR=$((MINOR + 1)); PATCH=0 ;;
+                *)     PATCH=$((PATCH + 1)) ;;
+              esac
+              VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            fi
+            TAG_NAME="v${VERSION}"
           else
-            VERSION="${{ github.event.inputs.version || '1.0.0' }}"
+            # Automatischer Push auf main / master:
+            # - Major (1.x.x): Master-Release (bleibt unveraendert, ausser explizit erhoeht)
+            # - Minor (x.3.x): neues Feature (VERSION-Datei erhoeht oder feat: / [minor] / [feature])
+            # - Patch (x.x.7): Bugfixes (Standard-Inkrement)
+            if [[ -z "${LATEST_VER}" ]]; then
+              VERSION="${FILE_VER:-1.3.8}"
+            elif [[ -n "${FILE_VER}" ]] && semver_gt "${FILE_VER}" "${LATEST_VER}"; then
+              VERSION="${FILE_VER}"
+            else
+              IFS=. read -r MAJOR MINOR PATCH <<< "${LATEST_VER}"
+              COMMIT_MSGS=$(git log "${LATEST_TAG}..HEAD" --format='%B' 2>/dev/null || git log -1 --format='%B')
+              if printf '%s\n' "${COMMIT_MSGS}" | grep -Eiq '(\[major\]|BREAKING[ -]CHANGE|^feat(\([^)]*\))?!:)'; then
+                MAJOR=$((MAJOR + 1))
+                MINOR=0
+                PATCH=0
+              elif printf '%s\n' "${COMMIT_MSGS}" | grep -Eiq '(^feat(\([^)]*\))?:|\[minor\]|\[feature\])'; then
+                MINOR=$((MINOR + 1))
+                PATCH=0
+              else
+                PATCH=$((PATCH + 1))
+              fi
+              VERSION="${MAJOR}.${MINOR}.${PATCH}"
+            fi
+
+            while tag_exists_on_other_commit "${VERSION}"; do
+              IFS=. read -r MAJOR MINOR PATCH <<< "${VERSION}"
+              VERSION="${MAJOR}.${MINOR}.$((PATCH + 1))"
+            done
             TAG_NAME="v${VERSION}"
           fi
+
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Ermittelte Release-Version: ${VERSION} (Tag: ${TAG_NAME}, letzter Tag: ${LATEST_TAG:-keiner}, VERSION-Datei: ${FILE_VER:-keine})"
 
       - name: Node.js einrichten
         uses: actions/setup-node@v6
@@ -102,11 +220,26 @@ jobs:
           path: release-assets/*.deb
 
       - name: GitHub Release erstellen & .deb-Pakete anhaengen
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
+        if: github.event_name == 'push' || inputs.create_release == true
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.meta.outputs.tag }}
+          target_commitish: ${{ github.sha }}
           name: SSH Console ${{ steps.meta.outputs.tag }}
           generate_release_notes: true
+          make_latest: 'true'
           files: |
             release-assets/*.deb
+
+      - name: Zusammenfassung in GitHub Actions ausgeben
+        run: |
+          {
+            echo "## Debian/Ubuntu-Pakete (.deb) erfolgreich gebaut"
+            echo ""
+            echo "- **Version:** \`${{ steps.meta.outputs.version }}\`"
+            echo "- **Release-Tag:** \`${{ steps.meta.outputs.tag }}\`"
+            echo "- **Pakete:**"
+            for f in release-assets/*.deb; do
+              echo "  - \`$(basename "$f")\`"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"

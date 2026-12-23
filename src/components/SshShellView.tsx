@@ -306,9 +306,12 @@ function SshShellTabPane({
     const container = terminalHostRef.current;
     if (!container) return;
 
+    const fallbackFontFamily = 'ui-monospace, SFMono-Regular, Menlo, monospace';
+    const terminalFontFamily = `"JetBrains Mono", ${fallbackFontFamily}`;
+
     const term = new XTerm({
       cursorBlink: true,
-      fontFamily: '"JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace',
+      fontFamily: terminalFontFamily,
       fontSize: 13,
       lineHeight: 1.3,
       scrollback: 5000,
@@ -340,10 +343,47 @@ function SshShellTabPane({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(container);
-    try {
-      fit.fit();
-    } catch {
-      // ignore if hidden during initial mount
+
+    let disposed = false;
+    let rafId: number | null = null;
+
+    const safeFit = () => {
+      if (disposed) return;
+      if (container.offsetWidth === 0 || container.offsetHeight === 0) return;
+      try {
+        fit.fit();
+      } catch {
+        // ignore if hidden or transitioning
+      }
+    };
+
+    const scheduleFit = () => {
+      if (disposed) return;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
+      rafId = window.requestAnimationFrame(() => {
+        rafId = null;
+        safeFit();
+      });
+    };
+
+    safeFit();
+
+    // Re-measure font metrics once JetBrains Mono finishes loading so cell height/descenders never clip
+    if (typeof document !== 'undefined' && 'fonts' in document && document.fonts?.ready) {
+      void document.fonts.ready.then(() => {
+        if (disposed) return;
+        try {
+          // Toggle fontFamily so xterm's CharSizeService re-measures the loaded webfont metrics
+          term.options.fontFamily = fallbackFontFamily;
+          term.options.fontFamily = terminalFontFamily;
+          term.clearTextureAtlas?.();
+        } catch {
+          // ignore
+        }
+        scheduleFit();
+      });
     }
 
     term.writeln(
@@ -368,22 +408,12 @@ function SshShellTabPane({
     });
 
     const observer = new ResizeObserver(() => {
-      if (container.offsetWidth === 0 || container.offsetHeight === 0) return;
-      try {
-        fit.fit();
-      } catch {
-        // ignore layout transition errors
-      }
+      scheduleFit();
     });
     observer.observe(container);
 
     const handleVisualViewportResize = () => {
-      if (container.offsetWidth === 0 || container.offsetHeight === 0) return;
-      try {
-        fit.fit();
-      } catch {
-        // ignore
-      }
+      scheduleFit();
     };
     window.visualViewport?.addEventListener('resize', handleVisualViewportResize);
 
@@ -391,6 +421,10 @@ function SshShellTabPane({
     fitRef.current = fit;
 
     return () => {
+      disposed = true;
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+      }
       const hadLiveSocket = wsRef.current !== null;
       closeSocket(true);
       if (hadLiveSocket) {
@@ -409,7 +443,7 @@ function SshShellTabPane({
   // Re-fit & focus terminal when tab becomes active, view becomes visible, or fullscreen toggles
   useEffect(() => {
     if (!isActive || !isVisible) return;
-    const id = window.setTimeout(() => {
+    const doFitAndFocus = () => {
       try {
         fitRef.current?.fit();
         if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
@@ -418,8 +452,13 @@ function SshShellTabPane({
       } catch {
         // ignore
       }
-    }, 50);
-    return () => window.clearTimeout(id);
+    };
+    const rafId = window.requestAnimationFrame(doFitAndFocus);
+    const timerId = window.setTimeout(doFitAndFocus, 60);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+    };
   }, [isActive, isVisible, isExpanded]);
 
   async function handleConnect(e?: React.FormEvent) {
@@ -550,8 +589,14 @@ function SshShellTabPane({
             ws.send(JSON.stringify({ type: 'ping' }));
           }
         }, 25_000);
+        try {
+          fitRef.current?.fit();
+        } catch {
+          // ignore
+        }
         if (term) {
           ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+          term.scrollToBottom();
           term.focus();
         }
       };
@@ -581,7 +626,18 @@ function SshShellTabPane({
               setConnState('connected');
               setStatusMessage(null);
             }
-            term?.focus();
+            window.requestAnimationFrame(() => {
+              try {
+                fitRef.current?.fit();
+              } catch {
+                // ignore
+              }
+              if (term && ws.readyState === WebSocket.OPEN) {
+                ws.send(JSON.stringify({ type: 'resize', cols: term.cols, rows: term.rows }));
+              }
+              term?.scrollToBottom();
+              term?.focus();
+            });
           } else if (msg.type === 'kex' && typeof msg.negotiatedKex === 'string' && msg.negotiatedKex) {
             setActiveNegotiatedKex(msg.negotiatedKex);
             setActivePqActive(
@@ -1300,12 +1356,13 @@ function SshShellTabPane({
         </div>
 
         <div
-          ref={terminalHostRef}
           onClick={() => termRef.current?.focus()}
-          className={`w-full p-2.5 sm:p-3 bg-slate-950 ${
+          className={`w-full px-2.5 pt-2.5 pb-3 sm:px-3 sm:pt-3 sm:pb-3.5 bg-[#0f172a] flex flex-col ${
             isExpanded ? 'flex-1 min-h-0' : 'h-[54dvh] min-h-[280px] sm:h-[520px]'
           }`}
-        />
+        >
+          <div ref={terminalHostRef} className="w-full flex-1 min-h-0" />
+        </div>
 
         {/* Touch Extra-Keys Bar for Smartphone / Tablet SSH sessions */}
         <div
