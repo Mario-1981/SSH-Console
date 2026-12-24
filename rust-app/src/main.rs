@@ -54,11 +54,16 @@ pub(crate) struct AppState {
     ping_notify: Arc<Notify>,
     shell_tickets: shell::ShellTicketStore,
     auth_challenges: auth_extra::AuthChallengeStore,
+    rate_limiter: auth_extra::AuthRateLimiter,
+    setup_lock: AsyncMutex<()>,
     bg_jobs: jobs::BackgroundJobStore,
 }
 
 type SharedState = Arc<AppState>;
 type ApiError = (StatusCode, Json<serde_json::Value>);
+
+const AUTH_RATE_WINDOW_SECS: i64 = 15 * 60;
+const UNIFORM_LOGIN_ERROR: &str = "Ungültiger Benutzername oder falsches Passwort.";
 
 #[derive(Debug, Deserialize, Default)]
 struct ListCommandsQuery {
@@ -169,22 +174,97 @@ fn current_compliant_user(
     Ok((user, token))
 }
 
-fn get_public_origin(headers: &HeaderMap) -> String {
+fn extract_client_ip(headers: &HeaderMap) -> String {
+    if let Some(raw) = headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return raw.chars().take(64).collect();
+    }
+    if let Some(raw) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return raw.chars().take(64).collect();
+    }
+    "local".to_string()
+}
+
+fn is_https_request(headers: &HeaderMap) -> bool {
+    headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split(',').next())
+        .map(|s| s.trim().eq_ignore_ascii_case("https"))
+        .unwrap_or(false)
+}
+
+fn is_valid_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 255 {
+        return false;
+    }
+    if trimmed.contains('@')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('?')
+        || trimmed.contains('#')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return false;
+    }
+    trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'))
+}
+
+fn parse_clean_origin(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        ("http", r)
+    } else {
+        return None;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if !is_valid_host_header(authority) {
+        return None;
+    }
+    Some(format!("{scheme}://{authority}"))
+}
+
+fn too_many_requests_resp(retry_after: u64, msg: &str) -> ApiError {
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(json!({ "error": msg, "retryAfterSec": retry_after })),
+    )
+}
+
+fn get_public_origin(headers: &HeaderMap, configured_public_url: Option<&str>) -> String {
+    if let Some(cfg) = configured_public_url.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(clean) = parse_clean_origin(cfg) {
+            return clean;
+        }
+    }
     if let Ok(env_url) = std::env::var("SSH_CONSOLE_PUBLIC_URL")
         .or_else(|_| std::env::var("APP_URL"))
     {
-        let clean = env_url.trim().trim_end_matches('/');
-        if clean.starts_with("http://") || clean.starts_with("https://") {
-            return clean.to_string();
+        if let Some(clean) = parse_clean_origin(&env_url) {
+            return clean;
         }
     }
     if let Some(origin) = headers
         .get(header::ORIGIN)
         .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| s.starts_with("http://") || s.starts_with("https://"))
+        .and_then(parse_clean_origin)
     {
-        return origin.trim_end_matches('/').to_string();
+        return origin;
     }
     let proto = headers
         .get("x-forwarded-proto")
@@ -199,21 +279,30 @@ fn get_public_origin(headers: &HeaderMap) -> String {
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.split(',').next())
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| is_valid_host_header(s))
         .unwrap_or("localhost:3000");
     format!("{proto}://{host}")
 }
 
-fn get_sso_callback_url(headers: &HeaderMap) -> String {
-    format!("{}/api/auth/sso/callback", get_public_origin(headers))
+fn get_sso_callback_url(headers: &HeaderMap, configured_public_url: Option<&str>) -> String {
+    format!(
+        "{}/api/auth/sso/callback",
+        get_public_origin(headers, configured_public_url)
+    )
 }
 
-fn get_sso_logout_callback_url(headers: &HeaderMap) -> String {
-    format!("{}/api/auth/sso/logout-callback", get_public_origin(headers))
+fn get_sso_logout_callback_url(headers: &HeaderMap, configured_public_url: Option<&str>) -> String {
+    format!(
+        "{}/api/auth/sso/logout-callback",
+        get_public_origin(headers, configured_public_url)
+    )
 }
 
-fn get_webauthn_context(headers: &HeaderMap) -> (String, String) {
-    let origin = get_public_origin(headers);
+fn get_webauthn_context(
+    headers: &HeaderMap,
+    configured_public_url: Option<&str>,
+) -> (String, String) {
+    let origin = get_public_origin(headers, configured_public_url);
     let after_scheme = origin
         .strip_prefix("https://")
         .or_else(|| origin.strip_prefix("http://"))
@@ -304,8 +393,8 @@ fn serialize_admin_auth_settings(state: &SharedState, headers: &HeaderMap) -> se
             "pqCertSupported": caps.pq_cert_supported,
         },
         "publicUrl": policy.public_url,
-        "callbackUrl": get_sso_callback_url(headers),
-        "logoutCallbackUrl": get_sso_logout_callback_url(headers)
+        "callbackUrl": get_sso_callback_url(headers, Some(&policy.public_url)),
+        "logoutCallbackUrl": get_sso_logout_callback_url(headers, Some(&policy.public_url))
     })
 }
 
@@ -317,7 +406,10 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-fn render_sso_callback_html(payload: serde_json::Value, title: &str, msg: &str) -> Html<String> {
+fn render_sso_callback_html(payload: serde_json::Value, title: &str, msg: &str) -> Response {
+    let mut nonce_bytes = [0u8; 16];
+    rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
+    let nonce = hex::encode(nonce_bytes);
     let safe_json = serde_json::to_string(&payload)
         .unwrap_or_else(|_| "{}".into())
         .replace('<', "\\u003c")
@@ -325,7 +417,7 @@ fn render_sso_callback_html(payload: serde_json::Value, title: &str, msg: &str) 
         .replace('&', "\\u0026");
     let t = escape_html(title);
     let m = escape_html(msg);
-    Html(format!(
+    let html = format!(
         r#"<!DOCTYPE html>
 <html lang="de">
 <head>
@@ -344,7 +436,7 @@ fn render_sso_callback_html(payload: serde_json::Value, title: &str, msg: &str) 
     <h1>{t}</h1>
     <p>{m}</p>
   </div>
-  <script>
+  <script nonce="{nonce}">
     (function () {{
       var data = {safe_json};
       try {{
@@ -366,7 +458,15 @@ fn render_sso_callback_html(payload: serde_json::Value, title: &str, msg: &str) 
   </script>
 </body>
 </html>"#
-    ))
+    );
+    let csp = format!(
+        "default-src 'self'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'"
+    );
+    let mut resp = Html(html).into_response();
+    if let Ok(val) = HeaderValue::from_str(&csp) {
+        resp.headers_mut().insert(header::CONTENT_SECURITY_POLICY, val);
+    }
+    resp
 }
 
 fn require_admin(
@@ -409,12 +509,15 @@ fn require_command_kind_perm(user: &UserPublic, kind: &str) -> Result<(), ApiErr
     }
 }
 
-fn build_session_cookie(token: String) -> Cookie<'static> {
-    Cookie::build((SESSION_COOKIE, token))
+fn build_session_cookie(token: String, headers: &HeaderMap) -> Cookie<'static> {
+    let mut builder = Cookie::build((SESSION_COOKIE, token))
         .path("/")
         .http_only(true)
-        .same_site(SameSite::Lax)
-        .build()
+        .same_site(SameSite::Lax);
+    if is_https_request(headers) {
+        builder = builder.secure(true);
+    }
+    builder.build()
 }
 
 async fn api_status(
@@ -452,25 +555,49 @@ async fn api_status(
 async fn api_setup(
     State(state): State<SharedState>,
     jar: CookieJar,
+    headers: HeaderMap,
     Json(req): Json<SetupRequest>,
 ) -> Result<(CookieJar, Json<serde_json::Value>), ApiError> {
+    let ip = extract_client_ip(&headers);
+    let setup_key = format!("setup:{ip}");
+    if let Err(retry) = state.rate_limiter.check(&setup_key, 10, AUTH_RATE_WINDOW_SECS) {
+        return Err(too_many_requests_resp(
+            retry,
+            "Zu viele Anfragen. Bitte warten Sie einen Moment.",
+        ));
+    }
+
+    let _setup_guard = state.setup_lock.lock().await;
     if state.db.is_initialized().unwrap_or(true) {
         return Err(err_resp(
             StatusCode::FORBIDDEN,
             "Ersteinrichtung bereits abgeschlossen. Registrierung ist deaktiviert.",
         ));
     }
-    let username =
-        auth::validate_username(&req.username).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    auth::validate_password_complexity(&req.password)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    let username = match auth::validate_username(&req.username) {
+        Ok(u) => u,
+        Err(e) => {
+            state.rate_limiter.record_failure(&setup_key, AUTH_RATE_WINDOW_SECS);
+            return Err(err_resp(StatusCode::BAD_REQUEST, e));
+        }
+    };
+    if let Err(e) = auth::validate_password_complexity(&req.password) {
+        state.rate_limiter.record_failure(&setup_key, AUTH_RATE_WINDOW_SECS);
+        return Err(err_resp(StatusCode::BAD_REQUEST, e));
+    }
     let hash =
         auth::hash_password(&req.password).map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let display = req.display_name.unwrap_or_else(|| username.clone());
-    let user = state
+    let user = match state
         .db
         .create_user(&username, &display, "admin", Some("admin"), "root", &hash)
-        .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    {
+        Ok(u) => u,
+        Err(e) => {
+            state.rate_limiter.record_failure(&setup_key, AUTH_RATE_WINDOW_SECS);
+            return Err(err_resp(StatusCode::BAD_REQUEST, e));
+        }
+    };
 
     if let Some(inst) = req.instance_name {
         let _ = state.db.set_instance_name(inst.trim());
@@ -482,9 +609,10 @@ async fn api_setup(
         .db
         .create_session(&user.id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    state.rate_limiter.clear(&setup_key);
 
     Ok((
-        jar.add(build_session_cookie(token.clone())),
+        jar.add(build_session_cookie(token.clone(), &headers)),
         Json(json!({
             "user": user,
             "settings": serialize_public_settings(&state),
@@ -495,8 +623,19 @@ async fn api_setup(
 
 async fn api_setup_restore(
     State(state): State<SharedState>,
+    headers: HeaderMap,
     Json(req): Json<backup::RestoreSetupBackupRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let ip = extract_client_ip(&headers);
+    let setup_key = format!("setup:{ip}");
+    if let Err(retry) = state.rate_limiter.check(&setup_key, 10, AUTH_RATE_WINDOW_SECS) {
+        return Err(too_many_requests_resp(
+            retry,
+            "Zu viele Anfragen. Bitte warten Sie einen Moment.",
+        ));
+    }
+
+    let _setup_guard = state.setup_lock.lock().await;
     if state.db.is_initialized().unwrap_or(true) {
         return Err(err_resp(
             StatusCode::FORBIDDEN,
@@ -506,14 +645,21 @@ async fn api_setup_restore(
     let st = Arc::clone(&state);
     let backup_raw = req.backup;
     let password = req.password;
-    let summary = tokio::task::spawn_blocking(move || {
+    let summary = match tokio::task::spawn_blocking(move || {
         let (_envelope, payload) = backup::decrypt_config_backup(&backup_raw, &password)?;
         st.db.restore_portable_backup(&st.vault, &payload)
     })
     .await
     .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, format!("Task-Fehler: {e}")))?
-    .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
+    {
+        Ok(s) => s,
+        Err(e) => {
+            state.rate_limiter.record_failure(&setup_key, AUTH_RATE_WINDOW_SECS);
+            return Err(err_resp(StatusCode::BAD_REQUEST, e));
+        }
+    };
 
+    state.rate_limiter.clear(&setup_key);
     state.ping_notify.notify_one();
 
     Ok(Json(json!({
@@ -541,27 +687,51 @@ async fn api_login(
     }
 
     let clean = req.username.trim().to_lowercase();
-    let Some((user, hash)) = state
-        .db
-        .find_user_for_login(&clean)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    else {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "Ungültige Zugangsdaten."));
-    };
-
-    if user.auth_provider == "sso" {
-        return Err(err_resp(
-            StatusCode::FORBIDDEN,
-            "Dieses Konto nutzt SSO. Bitte melden Sie sich über den SSO-Anbieter an.",
+    let ip = extract_client_ip(&headers);
+    let ip_key = format!("login:ip:{ip}");
+    let acct_key = format!("login:acct:{ip}:{}", clean.chars().take(64).collect::<String>());
+    if let Err(retry) = state.rate_limiter.check(&ip_key, 30, AUTH_RATE_WINDOW_SECS) {
+        return Err(too_many_requests_resp(
+            retry,
+            "Zu viele fehlgeschlagene Anmeldeversuche. Bitte versuchen Sie es später erneut.",
+        ));
+    }
+    if let Err(retry) = state.rate_limiter.check(&acct_key, 10, AUTH_RATE_WINDOW_SECS) {
+        return Err(too_many_requests_resp(
+            retry,
+            "Zu viele fehlgeschlagene Anmeldeversuche. Bitte versuchen Sie es später erneut.",
         ));
     }
 
+    let found = state
+        .db
+        .find_user_for_login(&clean)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let Some((user, hash)) = found else {
+        auth::verify_dummy_password(&req.password);
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
+        state.rate_limiter.record_failure(&acct_key, AUTH_RATE_WINDOW_SECS);
+        return Err(err_resp(StatusCode::UNAUTHORIZED, UNIFORM_LOGIN_ERROR));
+    };
+
+    if user.auth_provider == "sso" {
+        auth::verify_dummy_password(&req.password);
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
+        state.rate_limiter.record_failure(&acct_key, AUTH_RATE_WINDOW_SECS);
+        return Err(err_resp(StatusCode::UNAUTHORIZED, UNIFORM_LOGIN_ERROR));
+    }
+
     if !auth::verify_password(&req.password, &hash) {
-        return Err(err_resp(StatusCode::UNAUTHORIZED, "Ungültige Zugangsdaten."));
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
+        state.rate_limiter.record_failure(&acct_key, AUTH_RATE_WINDOW_SECS);
+        return Err(err_resp(StatusCode::UNAUTHORIZED, UNIFORM_LOGIN_ERROR));
     }
     if !user.active {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
         return Err(err_resp(StatusCode::FORBIDDEN, "Benutzerkonto ist deaktiviert."));
     }
+
+    state.rate_limiter.clear(&acct_key);
 
     if policy.passkey_enabled && policy.passkey_enforced && user.passkey_count > 0 {
         return Err((
@@ -580,7 +750,7 @@ async fn api_login(
             .unwrap_or_default();
         let has_totp = user.totp_enabled;
         let has_security_key = !sec_keys.is_empty();
-        let (origin, rp_id) = get_webauthn_context(&headers);
+        let (origin, rp_id) = get_webauthn_context(&headers, Some(&policy.public_url));
         let (webauthn_challenge, webauthn_options) = if has_security_key {
             let (_cid, challenge) = state.auth_challenges.store_webauthn_challenge(
                 Some(user.id.clone()),
@@ -623,7 +793,7 @@ async fn api_login(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok((
-        jar.add(build_session_cookie(token.clone())),
+        jar.add(build_session_cookie(token.clone(), &headers)),
         Json(json!({ "user": user, "sessionToken": token })),
     ))
 }
@@ -634,6 +804,15 @@ async fn api_login_2fa(
     headers: HeaderMap,
     Json(req): Json<TwoFactorLoginRequest>,
 ) -> Result<(CookieJar, Json<serde_json::Value>), ApiError> {
+    let ip = extract_client_ip(&headers);
+    let ip_key = format!("login2fa:ip:{ip}");
+    if let Err(retry) = state.rate_limiter.check(&ip_key, 20, AUTH_RATE_WINDOW_SECS) {
+        return Err(too_many_requests_resp(
+            retry,
+            "Zu viele 2FA-Fehlversuche. Bitte warten Sie einen Moment.",
+        ));
+    }
+
     let ticket_clean = req.ticket.trim();
     if ticket_clean.is_empty() {
         return Err(err_resp(
@@ -642,6 +821,7 @@ async fn api_login_2fa(
         ));
     }
     let Some(pending) = state.auth_challenges.peek_2fa_ticket(ticket_clean) else {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
         return Err(err_resp(
             StatusCode::UNAUTHORIZED,
             "Die 2FA-Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.",
@@ -660,6 +840,19 @@ async fn api_login_2fa(
         return Err(err_resp(StatusCode::FORBIDDEN, "Benutzerkonto ist deaktiviert."));
     }
 
+    let fail_2fa = |msg: &str| -> ApiError {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
+        let locked = state.auth_challenges.record_failed_2fa_attempt(ticket_clean);
+        err_resp(
+            StatusCode::UNAUTHORIZED,
+            if locked {
+                "Zu viele fehlgeschlagene 2FA-Versuche. Bitte melden Sie sich erneut an."
+            } else {
+                msg
+            },
+        )
+    };
+
     match req.method.as_str() {
         "totp" => {
             let code = req.code.as_deref().unwrap_or("");
@@ -668,10 +861,7 @@ async fn api_login_2fa(
                 .get_user_totp_secret_enc(&user.id)
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
             else {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
-                    "Authenticator-App ist nicht eingerichtet.",
-                ));
+                return Err(fail_2fa("Ungültiger Authenticator-Code. Bitte erneut versuchen."));
             };
             let plain_bytes = state
                 .vault
@@ -680,10 +870,7 @@ async fn api_login_2fa(
             let secret = String::from_utf8(plain_bytes.to_vec())
                 .map_err(|_| err_resp(StatusCode::INTERNAL_SERVER_ERROR, "TOTP-Schlüssel defekt."))?;
             if !auth_extra::verify_totp_code(&secret, code) {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
-                    "Ungültiger Authenticator-Code. Bitte erneut versuchen.",
-                ));
+                return Err(fail_2fa("Ungültiger Authenticator-Code. Bitte erneut versuchen."));
             }
         }
         "recovery" => {
@@ -700,8 +887,7 @@ async fn api_login_2fa(
                 .consume_recovery_code(&user.id, &hash)
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
             if !ok {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
+                return Err(fail_2fa(
                     "Ungültiger oder bereits verwendeter Wiederherstellungscode.",
                 ));
             }
@@ -734,19 +920,14 @@ async fn api_login_2fa(
                 .find_webauthn_by_cred_id(cred_id)
                 .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
             else {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
-                    "Unbekannter Sicherheitsschlüssel.",
-                ));
+                return Err(fail_2fa("Sicherheitsschlüssel konnte nicht verifiziert werden."));
             };
             if cred.user_id != user.id || cred.kind != "security-key" {
-                return Err(err_resp(
-                    StatusCode::UNAUTHORIZED,
-                    "Sicherheitsschlüssel gehört nicht zu diesem Benutzerkonto.",
-                ));
+                return Err(fail_2fa("Sicherheitsschlüssel konnte nicht verifiziert werden."));
             }
-            let (origin, rp_id) = get_webauthn_context(&headers);
-            let new_counter = auth_extra::verify_webauthn_authentication(
+            let policy = state.db.get_auth_policy();
+            let (origin, rp_id) = get_webauthn_context(&headers, Some(&policy.public_url));
+            let new_counter = match auth_extra::verify_webauthn_authentication(
                 assertion,
                 expected_challenge,
                 &origin,
@@ -756,7 +937,12 @@ async fn api_login_2fa(
                 false,
             )
             .await
-            .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e))?;
+            {
+                Ok(c) => c,
+                Err(_) => {
+                    return Err(fail_2fa("Sicherheitsschlüssel konnte nicht verifiziert werden."));
+                }
+            };
             state.db.update_webauthn_usage(&cred.id, new_counter);
         }
         _ => {
@@ -764,14 +950,21 @@ async fn api_login_2fa(
         }
     }
 
-    state.auth_challenges.consume_2fa_ticket(ticket_clean);
+    // Atomic consume prevents parallel replay of the same 2FA ticket
+    if state.auth_challenges.consume_2fa_ticket(ticket_clean).is_none() {
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "Die 2FA-Sitzung ist abgelaufen oder wurde bereits verwendet. Bitte melden Sie sich erneut an.",
+        ));
+    }
+    state.rate_limiter.clear(&ip_key);
     let token = state
         .db
         .create_session(&user.id)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok((
-        jar.add(build_session_cookie(token.clone())),
+        jar.add(build_session_cookie(token.clone(), &headers)),
         Json(json!({ "user": user, "sessionToken": token })),
     ))
 }
@@ -803,7 +996,7 @@ async fn api_passkey_login_options(
             "Passkey-Anmeldung ist vom Administrator nicht aktiviert.",
         ));
     }
-    let (origin, rp_id) = get_webauthn_context(&headers);
+    let (origin, rp_id) = get_webauthn_context(&headers, Some(&policy.public_url));
     let (challenge_id, challenge) = state.auth_challenges.store_webauthn_challenge(
         None,
         "passkey-login",
@@ -821,8 +1014,18 @@ async fn api_passkey_login_options(
 async fn api_passkey_login_verify(
     State(state): State<SharedState>,
     jar: CookieJar,
+    headers: HeaderMap,
     Json(req): Json<PasskeyLoginVerifyRequest>,
 ) -> Result<(CookieJar, Json<serde_json::Value>), ApiError> {
+    let ip = extract_client_ip(&headers);
+    let ip_key = format!("passkey:ip:{ip}");
+    if let Err(retry) = state.rate_limiter.check(&ip_key, 20, AUTH_RATE_WINDOW_SECS) {
+        return Err(too_many_requests_resp(
+            retry,
+            "Zu viele fehlgeschlagene Passkey-Versuche. Bitte warten Sie einen Moment.",
+        ));
+    }
+
     let policy = state.db.get_auth_policy();
     let local_disabled = policy.local_login_disabled
         && policy.sso_enabled
@@ -844,12 +1047,14 @@ async fn api_passkey_login_verify(
         .auth_challenges
         .consume_webauthn_challenge(req.challenge_id.trim())
     else {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
         return Err(err_resp(
             StatusCode::UNAUTHORIZED,
             "Passkey-Anfrage ist abgelaufen. Bitte erneut versuchen.",
         ));
     };
     if entry.kind != "passkey-login" {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
         return Err(err_resp(StatusCode::BAD_REQUEST, "Ungültige Passkey-Anfrage."));
     }
     let cred_id = req
@@ -857,33 +1062,29 @@ async fn api_passkey_login_verify(
         .get("id")
         .and_then(|v| v.as_str())
         .unwrap_or("");
-    let Some(cred) = state
+    let cred = state
         .db
         .find_webauthn_by_cred_id(cred_id)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    else {
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let Some(cred) = cred.filter(|c| c.kind == "passkey") else {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
         return Err(err_resp(
             StatusCode::UNAUTHORIZED,
-            "Dieser Passkey ist auf diesem Server nicht bekannt.",
+            "Passkey konnte nicht verifiziert werden.",
         ));
     };
-    if cred.kind != "passkey" {
-        return Err(err_resp(
-            StatusCode::UNAUTHORIZED,
-            "Dieser Schlüssel ist kein Passkey.",
-        ));
-    }
-    let Some(user) = state
+    let user = state
         .db
         .get_user_by_id(&cred.user_id)
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?
-    else {
-        return Err(err_resp(StatusCode::FORBIDDEN, "Benutzerkonto nicht gefunden."));
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let Some(user) = user.filter(|u| u.active) else {
+        state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
+        return Err(err_resp(
+            StatusCode::UNAUTHORIZED,
+            "Passkey konnte nicht verifiziert werden.",
+        ));
     };
-    if !user.active {
-        return Err(err_resp(StatusCode::FORBIDDEN, "Benutzerkonto ist deaktiviert."));
-    }
-    let new_counter = auth_extra::verify_webauthn_authentication(
+    let new_counter = match auth_extra::verify_webauthn_authentication(
         &req.response,
         &entry.challenge,
         &entry.origin,
@@ -893,8 +1094,18 @@ async fn api_passkey_login_verify(
         true,
     )
     .await
-    .map_err(|e| err_resp(StatusCode::UNAUTHORIZED, e))?;
+    {
+        Ok(c) => c,
+        Err(_) => {
+            state.rate_limiter.record_failure(&ip_key, AUTH_RATE_WINDOW_SECS);
+            return Err(err_resp(
+                StatusCode::UNAUTHORIZED,
+                "Passkey konnte nicht verifiziert werden.",
+            ));
+        }
+    };
 
+    state.rate_limiter.clear(&ip_key);
     state.db.update_webauthn_usage(&cred.id, new_counter);
     let token = state
         .db
@@ -902,7 +1113,7 @@ async fn api_passkey_login_verify(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e))?;
 
     Ok((
-        jar.add(build_session_cookie(token.clone())),
+        jar.add(build_session_cookie(token.clone(), &headers)),
         Json(json!({ "user": user, "sessionToken": token })),
     ))
 }
@@ -932,7 +1143,7 @@ async fn api_sso_url(
     }
     let auth_ep = auth_extra::validate_external_url(&policy.sso_auth_url)
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?;
-    let redirect_uri = get_sso_callback_url(&headers);
+    let redirect_uri = get_sso_callback_url(&headers, Some(&policy.public_url));
     let scopes = if policy.sso_scopes.trim().is_empty() {
         "openid profile email"
     } else {
@@ -964,8 +1175,9 @@ async fn api_sso_url(
 async fn api_sso_callback(
     State(state): State<SharedState>,
     jar: CookieJar,
+    headers: HeaderMap,
     Query(q): Query<SsoCallbackQuery>,
-) -> (CookieJar, Html<String>) {
+) -> (CookieJar, Response) {
     if let Some(err_code) = q.error.as_deref().filter(|s| !s.is_empty()) {
         let msg = q.error_description.as_deref().unwrap_or(err_code);
         return (
@@ -1101,6 +1313,7 @@ async fn api_sso_callback(
         &profile.username,
         &profile.display_name,
         &profile.email,
+        profile.email_verified,
         &dummy_hash,
     ) {
         Ok(res) => res,
@@ -1122,7 +1335,7 @@ async fn api_sso_callback(
                 .auth_challenges
                 .store_sso_session_hint(&token, profile.id_token.as_deref());
             (
-                jar.add(build_session_cookie(token.clone())),
+                jar.add(build_session_cookie(token.clone(), &headers)),
                 render_sso_callback_html(
                     json!({
                         "type": "SSO_LOGIN_SUCCESS",
@@ -1175,7 +1388,7 @@ async fn api_logout(
     }
 
     let sso_logout = if is_sso_session && policy.sso_enabled && policy.is_sso_configured() {
-        let post_logout_uri = get_sso_logout_callback_url(&headers);
+        let post_logout_uri = get_sso_logout_callback_url(&headers, Some(&policy.public_url));
         auth_extra::build_sso_logout_action(
             &policy.sso_logout_url,
             &policy.sso_issuer_url,
@@ -1188,11 +1401,14 @@ async fn api_logout(
         None
     };
 
-    let removal_cookie = Cookie::build((SESSION_COOKIE, ""))
+    let mut removal_builder = Cookie::build((SESSION_COOKIE, ""))
         .path("/")
         .http_only(true)
-        .same_site(SameSite::Lax)
-        .build();
+        .same_site(SameSite::Lax);
+    if is_https_request(&headers) {
+        removal_builder = removal_builder.secure(true);
+    }
+    let removal_cookie = removal_builder.build();
 
     (
         jar.remove(removal_cookie),
@@ -1363,7 +1579,7 @@ async fn api_webauthn_register_options(
             "Hardware-Schlüssel und Passkeys stehen nur für lokale Konten zur Verfügung.",
         ));
     }
-    let (origin, rp_id) = get_webauthn_context(&headers);
+    let (origin, rp_id) = get_webauthn_context(&headers, Some(&policy.public_url));
     let existing = state
         .db
         .list_webauthn_credentials(&user.id, None)
@@ -8171,6 +8387,8 @@ async fn main() {
         ping_notify,
         shell_tickets: shell::ShellTicketStore::default(),
         auth_challenges: auth_extra::AuthChallengeStore::default(),
+        rate_limiter: auth_extra::AuthRateLimiter::default(),
+        setup_lock: AsyncMutex::new(()),
         bg_jobs: jobs::BackgroundJobStore::default(),
     });
 
@@ -8550,8 +8768,93 @@ fn resolve_bind_addr() -> String {
     format!("{host}:{port}")
 }
 
+const DEFAULT_STRICT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'";
+
+fn is_blocked_static_path(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".map") {
+        return true;
+    }
+    for seg in lower.split('/') {
+        if seg.is_empty() || seg == ".well-known" {
+            continue;
+        }
+        if seg.starts_with('.') || seg.starts_with("%2e") {
+            return true;
+        }
+    }
+    false
+}
+
+fn extract_origin_host(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))?;
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+    if host.is_empty() {
+        None
+    } else {
+        Some(host.to_ascii_lowercase())
+    }
+}
+
 async fn security_headers_middleware(req: AxumRequest, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
+    let path = req.uri().path().to_string();
+    let is_api = path.starts_with("/api/");
+
+    // Block dotfiles (.git, .env, etc., except /.well-known/) and source maps (*.map)
+    if is_blocked_static_path(&path) {
+        return if is_api {
+            (StatusCode::NOT_FOUND, Json(json!({ "error": "Nicht gefunden." }))).into_response()
+        } else {
+            (StatusCode::NOT_FOUND, "Not Found").into_response()
+        };
+    }
+
+    // Same-origin CSRF check for cookie-authenticated API mutations
+    if is_api && !matches!(req.method().as_str(), "GET" | "HEAD" | "OPTIONS") {
+        let headers = req.headers();
+        let has_bearer_or_key =
+            headers.contains_key(header::AUTHORIZATION) || headers.contains_key("x-api-key");
+        let has_custom = headers.contains_key("x-requested-with");
+        let has_session_cookie = headers
+            .get(header::COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .map(|c| {
+                c.split(';').any(|part| {
+                    part.trim()
+                        .split_once('=')
+                        .map(|(k, v)| k.trim() == SESSION_COOKIE && !v.trim().is_empty())
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+
+        if has_session_cookie && !has_bearer_or_key && !has_custom {
+            let expected_host = headers
+                .get("x-forwarded-host")
+                .or_else(|| headers.get(header::HOST))
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.split(',').next())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let source_host = headers
+                .get(header::ORIGIN)
+                .or_else(|| headers.get(header::REFERER))
+                .and_then(|v| v.to_str().ok())
+                .and_then(extract_origin_host);
+
+            if expected_host.is_none() || source_host != expected_host {
+                return (
+                    StatusCode::FORBIDDEN,
+                    Json(json!({ "error": "Ungültiger oder fehlender Anfrage-Ursprung (Origin)." })),
+                )
+                    .into_response();
+            }
+        }
+    }
+
     let mut resp = next.run(req).await;
     let headers = resp.headers_mut();
     headers.insert(
@@ -8562,6 +8865,20 @@ async fn security_headers_middleware(req: AxumRequest, next: Next) -> Response {
         header::REFERRER_POLICY,
         HeaderValue::from_static("no-referrer"),
     );
+    headers.insert(
+        header::X_FRAME_OPTIONS,
+        HeaderValue::from_static("SAMEORIGIN"),
+    );
+    headers.insert(
+        header::HeaderName::from_static("permissions-policy"),
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), payment=()"),
+    );
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            HeaderValue::from_static(DEFAULT_STRICT_CSP),
+        );
+    }
     if is_api {
         headers.insert(
             header::CACHE_CONTROL,

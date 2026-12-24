@@ -4056,6 +4056,7 @@ impl Database {
         preferred_username: &str,
         display_name: &str,
         email: &str,
+        email_verified: bool,
         dummy_password_hash: &str,
     ) -> Result<(UserPublic, bool), String> {
         let user_id = {
@@ -4077,22 +4078,14 @@ impl Database {
                 .optional()
                 .map_err(|e| e.to_string())?;
 
-            if existing_id.is_none() && !email.is_empty() {
+            // Prevent OAuth/OIDC Pre-Hijacking: only link an unlinked account by email if
+            // the identity provider explicitly asserted email_verified == true.
+            // Never auto-link an existing local account solely by preferred_username.
+            if existing_id.is_none() && email_verified && !email.is_empty() {
                 existing_id = conn
                     .query_row(
-                        "SELECT id, active FROM users WHERE LOWER(email) = LOWER(?1)",
+                        "SELECT id, active FROM users WHERE (sso_subject IS NULL OR sso_subject = '') AND LOWER(email) = LOWER(?1)",
                         params![email],
-                        |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 1)),
-                    )
-                    .optional()
-                    .map_err(|e| e.to_string())?;
-            }
-
-            if existing_id.is_none() {
-                existing_id = conn
-                    .query_row(
-                        "SELECT id, active FROM users WHERE username = ?1",
-                        params![preferred_username],
                         |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? == 1)),
                     )
                     .optional()

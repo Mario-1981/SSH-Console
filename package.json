@@ -25,7 +25,7 @@
     "bcrypt-pbkdf": "^1.0.2",
     "express": "^4.21.2",
     "lucide-react": "^0.546.0",
-    "mysql2": "^3.24.6",
+    "mysql2": "^3.27.0",
     "qrcode": "^1.5.4",
     "react": "^19.0.1",
     "react-dom": "^19.0.1",

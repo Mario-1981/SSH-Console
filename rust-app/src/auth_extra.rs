@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Mutex, OnceLock};
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
@@ -274,6 +275,7 @@ pub struct TwoFactorTicketEntry {
     pub user_id: String,
     pub webauthn_challenge: Option<String>,
     pub expires_at: i64,
+    pub failed_attempts: u32,
 }
 
 #[derive(Debug, Clone)]
@@ -414,6 +416,7 @@ impl AuthChallengeStore {
                 user_id: user_id.to_string(),
                 webauthn_challenge,
                 expires_at: (Utc::now() + Duration::minutes(5)).timestamp(),
+                failed_attempts: 0,
             },
         );
         ticket
@@ -427,6 +430,26 @@ impl AuthChallengeStore {
             .unwrap_or_else(|e| e.into_inner());
         guard.retain(|_, v| v.expires_at > now);
         guard.get(ticket).cloned()
+    }
+
+    pub fn record_failed_2fa_attempt(&self, ticket: &str) -> bool {
+        const MAX_2FA_ATTEMPTS: u32 = 5;
+        let now = Utc::now().timestamp();
+        let mut guard = self
+            .two_factor_tickets
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, v| v.expires_at > now);
+        if let Some(entry) = guard.get_mut(ticket) {
+            entry.failed_attempts = entry.failed_attempts.saturating_add(1);
+            if entry.failed_attempts >= MAX_2FA_ATTEMPTS {
+                guard.remove(ticket);
+                return true;
+            }
+            false
+        } else {
+            true
+        }
     }
 
     pub fn consume_2fa_ticket(&self, ticket: &str) -> Option<TwoFactorTicketEntry> {
@@ -495,7 +518,146 @@ impl AuthChallengeStore {
     }
 }
 
+// ── Sliding-Window Auth Rate Limiter ────────────────────────────────────────
+
+#[derive(Default)]
+pub struct AuthRateLimiter {
+    buckets: Mutex<HashMap<String, Vec<i64>>>,
+}
+
+impl AuthRateLimiter {
+    pub fn check(&self, key: &str, max_attempts: usize, window_secs: i64) -> Result<(), u64> {
+        let now = Utc::now().timestamp();
+        let cutoff = now - window_secs;
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entries) = guard.get_mut(key) {
+            entries.retain(|&ts| ts > cutoff);
+            if entries.len() >= max_attempts {
+                let oldest = entries.first().copied().unwrap_or(now);
+                let retry_after = ((oldest + window_secs) - now).max(1) as u64;
+                return Err(retry_after);
+            }
+            if entries.is_empty() {
+                guard.remove(key);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn record_failure(&self, key: &str, window_secs: i64) {
+        let now = Utc::now().timestamp();
+        let cutoff = now - window_secs;
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 10_000 && !guard.contains_key(key) {
+            guard.retain(|_, v| {
+                v.retain(|&ts| ts > cutoff);
+                !v.is_empty()
+            });
+            if guard.len() >= 10_000 {
+                if let Some(first_key) = guard.keys().next().cloned() {
+                    guard.remove(&first_key);
+                }
+            }
+        }
+        let entries = guard.entry(key.to_string()).or_default();
+        entries.retain(|&ts| ts > cutoff);
+        entries.push(now);
+    }
+
+    pub fn clear(&self, key: &str) {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(key);
+    }
+}
+
 // ── OIDC Discovery & Token/UserInfo Exchange via /usr/bin/curl ──────────────
+
+fn is_blocked_outbound_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            a == 0
+                || a == 127
+                || (a == 169 && b == 254)
+                || (a == 100 && b == 100 && c == 100 && d == 200)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0] == 0
+                && segs[1] == 0
+                && segs[2] == 0
+                && segs[3] == 0
+                && segs[4] == 0
+                && segs[5] == 0xffff
+            {
+                let mapped = Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_outbound_ip(IpAddr::V4(mapped));
+            }
+            v6.is_unspecified()
+                || v6.is_loopback()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254]
+        }
+    }
+}
+
+fn parse_url_host_port(trimmed: &str) -> Result<(String, u16), String> {
+    let (default_port, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        (443u16, r)
+    } else if let Some(r) = trimmed.strip_prefix("http://") {
+        (80u16, r)
+    } else {
+        return Err("SSO-Endpunkte müssen mit https:// oder http:// beginnen.".into());
+    };
+    let authority = rest
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or("");
+    if authority.is_empty() {
+        return Err("Ungültige URL: Hostname fehlt.".into());
+    }
+    if authority.contains('@') {
+        return Err("Zugangsdaten in der URL (user@host) sind nicht zulässig.".into());
+    }
+    let (host, port_str) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_host, tail)) = after_open.split_once(']') else {
+            return Err("Ungültige IPv6-Adresse in der URL.".into());
+        };
+        let port_part = if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else if tail.is_empty() {
+            None
+        } else {
+            return Err("Ungültiger Port nach IPv6-Adresse.".into());
+        };
+        (v6_host.to_lowercase(), port_part)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        (h.to_lowercase(), Some(p))
+    } else {
+        (authority.to_lowercase(), None)
+    };
+
+    if host.is_empty() {
+        return Err("Ungültige URL: Hostname fehlt.".into());
+    }
+    let port = if let Some(ps) = port_str {
+        let parsed = ps
+            .parse::<u16>()
+            .map_err(|_| "Ungültige Portnummer in der URL.".to_string())?;
+        if parsed == 0 {
+            return Err("Ungültige Portnummer in der URL.".into());
+        }
+        parsed
+    } else {
+        default_port
+    };
+    Ok((host, port))
+}
 
 pub fn validate_external_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
@@ -505,29 +667,51 @@ pub fn validate_external_url(raw: &str) -> Result<String, String> {
     if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
         return Err("URL enthält ungültige Zeichen.".into());
     }
-    let rest = if let Some(r) = trimmed.strip_prefix("https://") {
-        r
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        r
-    } else {
-        return Err("SSO-Endpunkte müssen mit https:// oder http:// beginnen.".into());
-    };
-    let host_port = rest.split('/').next().unwrap_or("");
-    let host = host_port
-        .split('@')
-        .last()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_lowercase();
-    if host.is_empty() {
-        return Err("Ungültige URL: Hostname fehlt.".into());
+    let (host, _port) = parse_url_host_port(trimmed)?;
+    let clean_host = host.trim_end_matches('.');
+    if clean_host == "localhost"
+        || clean_host.ends_with(".localhost")
+        || clean_host == "metadata.google.internal"
+        || clean_host == "metadata.goog"
+        || clean_host == "instance-data"
+        || clean_host == "0.0.0.0"
+    {
+        return Err("Loopback- und Metadaten-Adressen sind als SSO-Endpunkt nicht zulässig.".into());
     }
-    if host == "169.254.169.254" || host == "metadata.google.internal" || host == "[fd00" {
-        return Err("Metadaten-Adressen sind als SSO-Endpunkt nicht zulässig.".into());
+    if let Ok(ip) = clean_host.parse::<IpAddr>() {
+        if is_blocked_outbound_ip(ip) {
+            return Err("Loopback-, Link-Local- und Metadaten-Adressen sind als SSO-Endpunkt nicht zulässig.".into());
+        }
     }
     Ok(trimmed.to_string())
+}
+
+pub async fn assert_safe_outbound_url(raw: &str) -> Result<String, String> {
+    let clean = validate_external_url(raw)?;
+    if clean.is_empty() {
+        return Err("SSO-Endpunkt-URL ist erforderlich.".into());
+    }
+    let (host, port) = parse_url_host_port(&clean)?;
+    if host.parse::<IpAddr>().is_err() {
+        let lookup = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((host.as_str(), port)),
+        )
+        .await
+        .map_err(|_| "DNS-Auflösung für den SSO-Endpunkt hat das Zeitlimit überschritten.".to_string())?
+        .map_err(|_| "Hostname des SSO-Endpunkts konnte nicht aufgelöst werden.".to_string())?;
+        let mut resolved_any = false;
+        for addr in lookup {
+            resolved_any = true;
+            if is_blocked_outbound_ip(addr.ip()) {
+                return Err("Der SSO-Endpunkt löst auf eine unzulässige Loopback-, Link-Local- oder Metadaten-Adresse auf.".into());
+            }
+        }
+        if !resolved_any {
+            return Err("Hostname des SSO-Endpunkts lieferte keine IP-Adresse.".into());
+        }
+    }
+    Ok(clean)
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -557,6 +741,7 @@ pub struct SsoProfile {
     pub username: String,
     pub display_name: String,
     pub email: String,
+    pub email_verified: bool,
     pub id_token: Option<String>,
     pub id_token_alg: Option<String>,
     pub id_token_post_quantum: bool,
@@ -567,6 +752,12 @@ async fn curl_get_json(url: &str, bearer_token: Option<&str>) -> Result<Value, S
     cmd.args([
         "-sS",
         "--fail-with-body",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-redirs",
+        "0",
         "--max-time",
         "12",
         "-H",
@@ -614,6 +805,12 @@ async fn curl_post_form_json(url: &str, form_body: &str) -> Result<Value, String
     let mut cmd = Command::new("/usr/bin/curl");
     cmd.args([
         "-sS",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-redirs",
+        "0",
         "--max-time",
         "12",
         "-X",
@@ -669,7 +866,8 @@ pub async fn discover_oidc(issuer_url: &str) -> Result<OidcDiscoveryResult, Stri
     } else {
         format!("{trimmed}/.well-known/openid-configuration")
     };
-    let doc = curl_get_json(&discovery_url, None).await?;
+    let safe_discovery_url = assert_safe_outbound_url(&discovery_url).await?;
+    let doc = curl_get_json(&safe_discovery_url, None).await?;
     let auth_ep = doc
         .get("authorization_endpoint")
         .and_then(|v| v.as_str())
@@ -857,7 +1055,7 @@ pub async fn build_sso_logout_action(
 }
 
 async fn fetch_jwks_keys(jwks_uri: &str, force_refresh: bool) -> Result<Vec<Value>, String> {
-    let safe_uri = validate_external_url(jwks_uri)?;
+    let safe_uri = assert_safe_outbound_url(jwks_uri).await?;
     let now = Utc::now().timestamp();
     if !force_refresh {
         let guard = jwks_cache().lock().unwrap_or_else(|e| e.into_inner());
@@ -1407,7 +1605,7 @@ pub async fn exchange_sso_code_for_profile(
     redirect_uri: &str,
     expected_nonce: Option<&str>,
 ) -> Result<SsoProfile, String> {
-    let token_ep = validate_external_url(token_url)?;
+    let token_ep = assert_safe_outbound_url(token_url).await?;
     let mut form = format!(
         "grant_type=authorization_code&code={}&redirect_uri={}&client_id={}&code_verifier={}",
         url_encode(code),
@@ -1457,7 +1655,7 @@ pub async fn exchange_sso_code_for_profile(
 
     if !userinfo_url.trim().is_empty() {
         if let Some(access_tok) = token_json.get("access_token").and_then(|v| v.as_str()) {
-            let ui_ep = validate_external_url(userinfo_url)?;
+            let ui_ep = assert_safe_outbound_url(userinfo_url).await?;
             if let Ok(ui_json) = curl_get_json(&ui_ep, Some(access_tok)).await {
                 if let Some(obj) = ui_json.as_object() {
                     if let (Some(ref v_sub), Some(ui_sub)) = (
@@ -1548,11 +1746,17 @@ pub async fn exchange_sso_code_for_profile(
         .map(is_post_quantum_oidc_alg)
         .unwrap_or(false);
 
+    let email_verified = claims
+        .get("email_verified")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
     Ok(SsoProfile {
         sub,
         username,
         display_name: display_name.chars().take(64).collect(),
         email,
+        email_verified,
         id_token: raw_id_token,
         id_token_alg: verified_alg,
         id_token_post_quantum,

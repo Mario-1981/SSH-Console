@@ -38,6 +38,7 @@ import {
 import {
   ADMIN_GROUP_ID,
   decryptSecret,
+  hashPassword,
   hasJumpHosts,
   normalizeGroupCaAssignments,
   normalizeJumpHosts,
@@ -69,6 +70,8 @@ import {
 } from './server/totp.ts';
 import {
   buildSsoLogoutAction,
+  checkAuthRateLimit,
+  clearAuthFailures,
   consumePendingTotpSetup,
   consumeSsoSessionHint,
   consumeSsoState,
@@ -80,10 +83,13 @@ import {
   createWebAuthnRegistrationOptions,
   discoverOidcConfiguration,
   exchangeSsoCodeForProfile,
+  extractClientIp,
   getSsoCallbackUrl,
   getSsoLogoutCallbackUrl,
   getWebAuthnContext,
   peekTwoFactorTicket,
+  recordAuthFailure,
+  recordFailedTwoFactorAttempt,
   storePendingTotpSetup,
   storeSsoSessionHint,
   storeWebAuthnChallenge,
@@ -110,6 +116,9 @@ import { parseServerImportText } from './src/serverCsvImport.ts';
 
 const COOKIE_NAME = 'trixiessh_session';
 const RUST_APP_DIR = path.resolve(process.cwd(), 'rust-app');
+const DUMMY_PASSWORD = hashPassword(crypto.randomBytes(24).toString('hex'));
+const AUTH_RATE_WINDOW_MS = 15 * 60 * 1000;
+const UNIFORM_LOGIN_ERROR = 'Ungültiger Benutzername oder falsches Passwort.';
 
 interface AuthedRequest extends Request {
   user?: StoredUser;
@@ -301,8 +310,8 @@ function serializeAdminAuthSettings(req: Request) {
       pqCertSupported: caps.pqCertSupported,
     },
     publicUrl: s.publicUrl || '',
-    callbackUrl: getSsoCallbackUrl(req),
-    logoutCallbackUrl: getSsoLogoutCallbackUrl(req),
+    callbackUrl: getSsoCallbackUrl(req, s.publicUrl),
+    logoutCallbackUrl: getSsoLogoutCallbackUrl(req, s.publicUrl),
   };
 }
 
@@ -353,7 +362,12 @@ function escapeHtml(text: string): string {
     .replace(/'/g, '&#39;');
 }
 
-function renderSsoCallbackPage(payload: Record<string, unknown>, title: string, message: string): string {
+function renderSsoCallbackPage(
+  payload: Record<string, unknown>,
+  title: string,
+  message: string,
+  nonce: string
+): string {
   const safeJson = JSON.stringify(payload)
     .replace(/</g, '\\u003c')
     .replace(/>/g, '\\u003e')
@@ -380,7 +394,7 @@ function renderSsoCallbackPage(payload: Record<string, unknown>, title: string, 
     <h1>${escapedTitle}</h1>
     <p>${escapedMsg}</p>
   </div>
-  <script>
+  <script nonce="${nonce}">
     (function () {
       var data = ${safeJson};
       try {
@@ -402,6 +416,24 @@ function renderSsoCallbackPage(payload: Record<string, unknown>, title: string, 
   </script>
 </body>
 </html>`;
+}
+
+function sendSsoCallbackHtml(
+  res: Response,
+  status: number,
+  payload: Record<string, unknown>,
+  title: string,
+  message: string
+) {
+  const nonce = crypto.randomBytes(16).toString('base64');
+  res.setHeader(
+    'Content-Security-Policy',
+    `default-src 'self'; script-src 'nonce-${nonce}'; style-src 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'self'`
+  );
+  res
+    .status(status)
+    .type('html')
+    .send(renderSsoCallbackPage(payload, title, message, nonce));
 }
 
 function requireAuth(req: AuthedRequest, res: Response, next: NextFunction) {
@@ -584,9 +616,37 @@ async function startServer() {
     };
   }
 
+  const isProd = process.env.NODE_ENV === 'production';
+  const defaultCsp = isProd
+    ? "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'"
+    : "default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' ws: wss:; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self' https://aistudio.google.com https://*.google.com https://*.googleusercontent.com https://*.usercontent.goog";
+
   app.use((req: Request, res: Response, next: NextFunction) => {
+    let decodedPath = req.path;
+    try {
+      decodedPath = decodeURIComponent(req.path);
+    } catch {
+      res.status(400).send('Bad Request');
+      return;
+    }
+    const isViteDevCache = !isProd && decodedPath.startsWith('/node_modules/.vite/');
+    // Block access to hidden dotfiles (.git, .env, etc., except /.well-known/ and Vite dev cache) and JS/CSS source maps
+    if ((!isViteDevCache && /(^|\/)\.(?!well-known(\/|$))/i.test(decodedPath)) || /\.map$/i.test(decodedPath)) {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'Nicht gefunden.' });
+      } else {
+        res.status(404).send('Not Found');
+      }
+      return;
+    }
+
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('Content-Security-Policy', defaultCsp);
+    if (isProd) {
+      res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+    }
     if (req.path.startsWith('/api/')) {
       res.setHeader('Cache-Control', 'no-store');
     }
@@ -654,27 +714,50 @@ async function startServer() {
     });
   });
 
+  let setupInFlight = false;
+
   // First-Run Initial Admin Setup (strictly locked once an admin exists)
   app.post('/api/setup', (req: Request, res: Response) => {
+    const ip = extractClientIp(req);
+    const setupRate = checkAuthRateLimit(`setup:${ip}`, 10, AUTH_RATE_WINDOW_MS);
+    if (!setupRate.allowed) {
+      res.setHeader('Retry-After', String(setupRate.retryAfterSec));
+      res.status(429).json({ error: 'Zu viele Anfragen. Bitte warten Sie einen Moment.' });
+      return;
+    }
+
     if (store.isInitialized()) {
       res.status(403).json({
         error: 'Ersteinrichtung bereits abgeschlossen. Eine Selbstregistrierung ist deaktiviert.',
       });
       return;
     }
+    if (setupInFlight) {
+      res.status(409).json({ error: 'Ersteinrichtung wird bereits durchgeführt.' });
+      return;
+    }
 
     const { username, displayName, password, instanceName } = req.body ?? {};
     if (typeof username !== 'string' || !/^[a-z0-9._-]{2,32}$/i.test(username.trim())) {
+      recordAuthFailure(`setup:${ip}`, AUTH_RATE_WINDOW_MS);
       res.status(400).json({ error: 'Ungültiger Benutzername (2–32 Zeichen: a-z, 0-9, ., _, -).' });
       return;
     }
     const passwordErr = validatePasswordComplexity(password);
     if (passwordErr) {
+      recordAuthFailure(`setup:${ip}`, AUTH_RATE_WINDOW_MS);
       res.status(400).json({ error: passwordErr });
       return;
     }
 
+    setupInFlight = true;
     try {
+      if (store.isInitialized()) {
+        res.status(403).json({
+          error: 'Ersteinrichtung bereits abgeschlossen. Eine Selbstregistrierung ist deaktiviert.',
+        });
+        return;
+      }
       const admin = store.setupInitialAdmin({
         username,
         displayName: typeof displayName === 'string' ? displayName : username,
@@ -683,22 +766,38 @@ async function startServer() {
       });
       const session = store.createSession(admin.id);
       setSessionCookie(req, res, session.token);
+      clearAuthFailures(`setup:${ip}`);
       res.status(201).json({
         user: sanitizeUser(admin),
         settings: serializePublicSettings(),
         sessionToken: session.token,
       });
     } catch (err) {
+      recordAuthFailure(`setup:${ip}`, AUTH_RATE_WINDOW_MS);
       res.status(400).json({ error: err instanceof Error ? err.message : 'Fehler bei der Ersteinrichtung.' });
+    } finally {
+      setupInFlight = false;
     }
   });
 
   // First-Run Restore from Password-Encrypted Configuration Export (strictly locked once initialized)
   app.post('/api/setup/restore', (req: Request, res: Response) => {
+    const ip = extractClientIp(req);
+    const setupRate = checkAuthRateLimit(`setup:${ip}`, 10, AUTH_RATE_WINDOW_MS);
+    if (!setupRate.allowed) {
+      res.setHeader('Retry-After', String(setupRate.retryAfterSec));
+      res.status(429).json({ error: 'Zu viele Anfragen. Bitte warten Sie einen Moment.' });
+      return;
+    }
+
     if (store.isInitialized()) {
       res.status(403).json({
         error: 'Ersteinrichtung bereits abgeschlossen. Eine Wiederherstellung über das Setup ist deaktiviert.',
       });
+      return;
+    }
+    if (setupInFlight) {
+      res.status(409).json({ error: 'Ersteinrichtung wird bereits durchgeführt.' });
       return;
     }
 
@@ -716,20 +815,31 @@ async function startServer() {
       return;
     }
 
+    setupInFlight = true;
     try {
+      if (store.isInitialized()) {
+        res.status(403).json({
+          error: 'Ersteinrichtung bereits abgeschlossen. Eine Wiederherstellung über das Setup ist deaktiviert.',
+        });
+        return;
+      }
       const { payload } = decryptConfigBackup(backupContent, password);
       const restored = store.restorePortableBackup(payload);
+      clearAuthFailures(`setup:${ip}`);
       res.status(201).json({
         restored,
         settings: serializePublicSettings(),
       });
     } catch (err) {
+      recordAuthFailure(`setup:${ip}`, AUTH_RATE_WINDOW_MS);
       res.status(400).json({
         error:
           err instanceof Error
             ? err.message
             : 'Wiederherstellung der Konfiguration fehlgeschlagen.',
       });
+    } finally {
+      setupInFlight = false;
     }
   });
 
@@ -752,25 +862,50 @@ async function startServer() {
       return;
     }
 
-    const user = store.findUserByUsername(username);
-    if (!user) {
-      res.status(401).json({ error: 'Ungültiger Benutzername oder falsches Passwort.' });
-      return;
-    }
-    if ((user.authProvider || 'local') === 'sso') {
-      res.status(403).json({
-        error: 'Dieses Konto nutzt SSO. Bitte melden Sie sich über den SSO-Anbieter an.',
+    const ip = extractClientIp(req);
+    const cleanUser = username.trim().toLowerCase().slice(0, 64);
+    const ipKey = `login:ip:${ip}`;
+    const acctKey = `login:acct:${ip}:${cleanUser}`;
+
+    const ipRate = checkAuthRateLimit(ipKey, 30, AUTH_RATE_WINDOW_MS);
+    if (!ipRate.allowed) {
+      res.setHeader('Retry-After', String(ipRate.retryAfterSec));
+      res.status(429).json({
+        error: 'Zu viele fehlgeschlagene Anmeldeversuche. Bitte versuchen Sie es später erneut.',
       });
       return;
     }
+    const acctRate = checkAuthRateLimit(acctKey, 10, AUTH_RATE_WINDOW_MS);
+    if (!acctRate.allowed) {
+      res.setHeader('Retry-After', String(acctRate.retryAfterSec));
+      res.status(429).json({
+        error: 'Zu viele fehlgeschlagene Anmeldeversuche. Bitte versuchen Sie es später erneut.',
+      });
+      return;
+    }
+
+    const user = store.findUserByUsername(username);
+    if (!user || (user.authProvider || 'local') === 'sso') {
+      // Constant-time dummy verification to prevent username & auth-provider enumeration
+      verifyPassword(password, DUMMY_PASSWORD.salt, DUMMY_PASSWORD.hash);
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
+      recordAuthFailure(acctKey, AUTH_RATE_WINDOW_MS);
+      res.status(401).json({ error: UNIFORM_LOGIN_ERROR });
+      return;
+    }
     if (!verifyPassword(password, user.passwordSalt, user.passwordHash)) {
-      res.status(401).json({ error: 'Ungültiger Benutzername oder falsches Passwort.' });
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
+      recordAuthFailure(acctKey, AUTH_RATE_WINDOW_MS);
+      res.status(401).json({ error: UNIFORM_LOGIN_ERROR });
       return;
     }
     if (!user.active) {
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
       res.status(403).json({ error: 'Dieses Benutzerkonto wurde vom Administrator deaktiviert.' });
       return;
     }
+
+    clearAuthFailures(acctKey);
 
     // If Passkeys are enforced and the user already has a Passkey, require Passkey login
     const passkeyCount = store.listUserWebAuthnCredentials(user.id, 'passkey').length;
@@ -788,7 +923,7 @@ async function startServer() {
     const hasTotp = Boolean(user.totpEnabled);
     const hasSecurityKey = securityKeys.length > 0;
     if (settings.twoFactorEnabled && (hasTotp || hasSecurityKey)) {
-      const { rpId } = getWebAuthnContext(req);
+      const { rpId } = getWebAuthnContext(req, settings.publicUrl);
       const webauthnOptions = hasSecurityKey
         ? await createWebAuthnAuthenticationOptions({
             rpId,
@@ -819,27 +954,50 @@ async function startServer() {
 
   // Local Login Step 2: Verify 2FA (Authenticator App TOTP, Recovery Code, or Hardware Security Key)
   app.post('/api/auth/login/2fa', async (req: Request, res: Response) => {
+    const ip = extractClientIp(req);
+    const ipKey = `login2fa:ip:${ip}`;
+    const rate = checkAuthRateLimit(ipKey, 20, AUTH_RATE_WINDOW_MS);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: 'Zu viele 2FA-Fehlversuche. Bitte warten Sie einen Moment.',
+      });
+      return;
+    }
+
     const { ticket, method, code, assertion } = req.body ?? {};
     if (typeof ticket !== 'string' || !ticket.trim()) {
       res.status(400).json({ error: '2FA-Anmeldeticket fehlt oder ist abgelaufen.' });
       return;
     }
-    const pending = peekTwoFactorTicket(ticket.trim());
+    const cleanTicket = ticket.trim();
+    const pending = peekTwoFactorTicket(cleanTicket);
     if (!pending) {
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
       res.status(401).json({ error: 'Die 2FA-Sitzung ist abgelaufen. Bitte melden Sie sich erneut an.' });
       return;
     }
     const user = store.findUserById(pending.userId);
     if (!user || !user.active) {
-      consumeTwoFactorTicket(ticket.trim());
+      consumeTwoFactorTicket(cleanTicket);
       res.status(403).json({ error: 'Benutzerkonto ist nicht verfügbar.' });
       return;
     }
 
+    const fail2fa = (message: string) => {
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
+      const locked = recordFailedTwoFactorAttempt(cleanTicket);
+      res.status(401).json({
+        error: locked
+          ? 'Zu viele fehlgeschlagene 2FA-Versuche. Bitte melden Sie sich erneut an.'
+          : message,
+      });
+    };
+
     if (method === 'totp') {
       const secret = store.getUserTotpSecretPlain(user.id);
       if (!secret || typeof code !== 'string' || !verifyTotpCode(secret, code)) {
-        res.status(401).json({ error: 'Ungültiger Authenticator-Code. Bitte erneut versuchen.' });
+        fail2fa('Ungültiger Authenticator-Code. Bitte erneut versuchen.');
         return;
       }
     } else if (method === 'recovery') {
@@ -849,7 +1007,7 @@ async function startServer() {
       }
       const ok = store.consumeRecoveryCode(user.id, hashRecoveryCode(code));
       if (!ok) {
-        res.status(401).json({ error: 'Ungültiger oder bereits verwendeter Wiederherstellungscode.' });
+        fail2fa('Ungültiger oder bereits verwendeter Wiederherstellungscode.');
         return;
       }
     } else if (method === 'security-key') {
@@ -859,10 +1017,10 @@ async function startServer() {
       }
       const cred = store.findWebAuthnCredentialByCredId(assertion.id);
       if (!cred || cred.userId !== user.id || cred.kind !== 'security-key') {
-        res.status(401).json({ error: 'Sicherheitsschlüssel gehört nicht zu diesem Benutzerkonto.' });
+        fail2fa('Sicherheitsschlüssel konnte nicht verifiziert werden.');
         return;
       }
-      const { origin, rpId } = getWebAuthnContext(req);
+      const { origin, rpId } = getWebAuthnContext(req, store.getSettings().publicUrl);
       try {
         const result = await verifyWebAuthnAuthentication({
           response: assertion,
@@ -873,13 +1031,8 @@ async function startServer() {
           requireUserVerification: false,
         });
         store.updateWebAuthnCredentialUsage(cred.id, result.newCounter);
-      } catch (err) {
-        res.status(401).json({
-          error:
-            err instanceof Error
-              ? err.message
-              : 'Sicherheitsschlüssel konnte nicht verifiziert werden.',
-        });
+      } catch {
+        fail2fa('Sicherheitsschlüssel konnte nicht verifiziert werden.');
         return;
       }
     } else {
@@ -887,7 +1040,14 @@ async function startServer() {
       return;
     }
 
-    consumeTwoFactorTicket(ticket.trim());
+    // Atomic consume prevents parallel replay of the same 2FA ticket
+    if (!consumeTwoFactorTicket(cleanTicket)) {
+      res.status(401).json({
+        error: 'Die 2FA-Sitzung ist abgelaufen oder wurde bereits verwendet. Bitte melden Sie sich erneut an.',
+      });
+      return;
+    }
+    clearAuthFailures(ipKey);
     const session = store.createSession(user.id);
     setSessionCookie(req, res, session.token);
     res.json({
@@ -911,7 +1071,7 @@ async function startServer() {
       res.status(403).json({ error: 'Passkeys sind vom Administrator nicht aktiviert.' });
       return;
     }
-    const { origin, rpId } = getWebAuthnContext(req);
+    const { origin, rpId } = getWebAuthnContext(req, settings.publicUrl);
     const options = await createWebAuthnAuthenticationOptions({
       rpId,
       requireUserVerification: true,
@@ -926,6 +1086,17 @@ async function startServer() {
   });
 
   app.post('/api/auth/passkey/login/verify', async (req: Request, res: Response) => {
+    const ip = extractClientIp(req);
+    const ipKey = `passkey:ip:${ip}`;
+    const rate = checkAuthRateLimit(ipKey, 20, AUTH_RATE_WINDOW_MS);
+    if (!rate.allowed) {
+      res.setHeader('Retry-After', String(rate.retryAfterSec));
+      res.status(429).json({
+        error: 'Zu viele fehlgeschlagene Passkey-Versuche. Bitte warten Sie einen Moment.',
+      });
+      return;
+    }
+
     const settings = store.getSettings();
     if (settings.localLoginDisabled || !settings.passkeyEnabled) {
       res.status(403).json({ error: 'Passkey-Anmeldung ist derzeit nicht verfügbar.' });
@@ -938,17 +1109,15 @@ async function startServer() {
     }
     const challenge = consumeWebAuthnChallenge(challengeId);
     if (!challenge || challenge.kind !== 'passkey-login') {
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
       res.status(401).json({ error: 'Passkey-Challenge ist abgelaufen. Bitte erneut versuchen.' });
       return;
     }
     const cred = store.findWebAuthnCredentialByCredId(response.id);
-    if (!cred || cred.kind !== 'passkey') {
-      res.status(401).json({ error: 'Unbekannter Passkey.' });
-      return;
-    }
-    const user = store.findUserById(cred.userId);
-    if (!user || !user.active) {
-      res.status(403).json({ error: 'Das zugehörige Benutzerkonto ist deaktiviert.' });
+    const user = cred && cred.kind === 'passkey' ? store.findUserById(cred.userId) : undefined;
+    if (!cred || cred.kind !== 'passkey' || !user || !user.active) {
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
+      res.status(401).json({ error: 'Passkey konnte nicht verifiziert werden.' });
       return;
     }
 
@@ -961,6 +1130,7 @@ async function startServer() {
         credential: cred,
         requireUserVerification: true,
       });
+      clearAuthFailures(ipKey);
       store.updateWebAuthnCredentialUsage(cred.id, result.newCounter);
       const session = store.createSession(user.id);
       setSessionCookie(req, res, session.token);
@@ -968,9 +1138,10 @@ async function startServer() {
         user: sanitizeUser(user),
         sessionToken: session.token,
       });
-    } catch (err) {
+    } catch {
+      recordAuthFailure(ipKey, AUTH_RATE_WINDOW_MS);
       res.status(401).json({
-        error: err instanceof Error ? err.message : 'Passkey konnte nicht verifiziert werden.',
+        error: 'Passkey konnte nicht verifiziert werden.',
       });
     }
   });
@@ -1009,7 +1180,7 @@ async function startServer() {
       return;
     }
 
-    const redirectUri = getSsoCallbackUrl(req);
+    const redirectUri = getSsoCallbackUrl(req, settings.publicUrl);
     const codeVerifier = crypto.randomBytes(32).toString('base64url');
     const scopes = settings.ssoScopes || 'openid profile email';
     const hasOpenidScope = scopes.split(/\s+/).includes('openid');
@@ -1046,47 +1217,38 @@ async function startServer() {
       typeof req.query.error_description === 'string' ? req.query.error_description : '';
     if (errorParam) {
       const msg = errorDesc || errorParam;
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderSsoCallbackPage(
-            { type: 'SSO_ERROR', error: `SSO-Anbieter meldete Fehler: ${msg}` },
-            'SSO-Anmeldung fehlgeschlagen',
-            msg
-          )
-        );
+      sendSsoCallbackHtml(
+        res,
+        200,
+        { type: 'SSO_ERROR', error: `SSO-Anbieter meldete Fehler: ${msg}` },
+        'SSO-Anmeldung fehlgeschlagen',
+        msg
+      );
       return;
     }
 
     const code = typeof req.query.code === 'string' ? req.query.code : '';
     const state = typeof req.query.state === 'string' ? req.query.state : '';
     if (!code || !state) {
-      res
-        .status(400)
-        .type('html')
-        .send(
-          renderSsoCallbackPage(
-            { type: 'SSO_ERROR', error: 'Ungültige SSO-Callback-Parameter (code/state fehlt).' },
-            'SSO-Callback ungültig',
-            'Fehlende Parameter.'
-          )
-        );
+      sendSsoCallbackHtml(
+        res,
+        400,
+        { type: 'SSO_ERROR', error: 'Ungültige SSO-Callback-Parameter (code/state fehlt).' },
+        'SSO-Callback ungültig',
+        'Fehlende Parameter.'
+      );
       return;
     }
 
     const stateEntry = consumeSsoState(state);
     if (!stateEntry) {
-      res
-        .status(400)
-        .type('html')
-        .send(
-          renderSsoCallbackPage(
-            { type: 'SSO_ERROR', error: 'SSO-Anfrage ist abgelaufen oder wurde bereits verwendet.' },
-            'SSO-Sitzung abgelaufen',
-            'Bitte starten Sie die Anmeldung erneut.'
-          )
-        );
+      sendSsoCallbackHtml(
+        res,
+        400,
+        { type: 'SSO_ERROR', error: 'SSO-Anfrage ist abgelaufen oder wurde bereits verwendet.' },
+        'SSO-Sitzung abgelaufen',
+        'Bitte starten Sie die Anmeldung erneut.'
+      );
       return;
     }
 
@@ -1110,26 +1272,23 @@ async function startServer() {
         const algSuffix = profile.idTokenAlg
           ? ` · Signatur verifiziert: ${profile.idTokenAlg}${profile.idTokenPostQuantum ? ' (Post-Quantum)' : ''}`
           : '';
-        res
-          .status(200)
-          .type('html')
-          .send(
-            renderSsoCallbackPage(
-              {
-                type: 'SSO_TEST_SUCCESS',
-                testedAt: updated.ssoTestedAt,
-                idTokenAlg: profile.idTokenAlg ?? null,
-                idTokenPostQuantum: Boolean(profile.idTokenPostQuantum),
-                profile: {
-                  username: profile.username,
-                  displayName: profile.displayName,
-                  email: profile.email,
-                },
-              },
-              'SSO-Test erfolgreich',
-              `Verbindung bestätigt für ${profile.displayName} (${profile.email || profile.username})${algSuffix}. Dieses Fenster schließt sich automatisch.`
-            )
-          );
+        sendSsoCallbackHtml(
+          res,
+          200,
+          {
+            type: 'SSO_TEST_SUCCESS',
+            testedAt: updated.ssoTestedAt,
+            idTokenAlg: profile.idTokenAlg ?? null,
+            idTokenPostQuantum: Boolean(profile.idTokenPostQuantum),
+            profile: {
+              username: profile.username,
+              displayName: profile.displayName,
+              email: profile.email,
+            },
+          },
+          'SSO-Test erfolgreich',
+          `Verbindung bestätigt für ${profile.displayName} (${profile.email || profile.username})${algSuffix}. Dieses Fenster schließt sich automatisch.`
+        );
         return;
       }
 
@@ -1140,32 +1299,26 @@ async function startServer() {
       const session = store.createSession(user.id);
       storeSsoSessionHint(session.token, profile.idToken);
       setSessionCookie(req, res, session.token);
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderSsoCallbackPage(
-            {
-              type: 'SSO_LOGIN_SUCCESS',
-              sessionToken: session.token,
-              created,
-            },
-            'SSO-Anmeldung erfolgreich',
-            `Angemeldet als ${user.displayName}. Sie werden weitergeleitet...`
-          )
-        );
+      sendSsoCallbackHtml(
+        res,
+        200,
+        {
+          type: 'SSO_LOGIN_SUCCESS',
+          sessionToken: session.token,
+          created,
+        },
+        'SSO-Anmeldung erfolgreich',
+        `Angemeldet als ${user.displayName}. Sie werden weitergeleitet...`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'SSO-Authentifizierung fehlgeschlagen.';
-      res
-        .status(200)
-        .type('html')
-        .send(
-          renderSsoCallbackPage(
-            { type: 'SSO_ERROR', error: msg },
-            'SSO fehlgeschlagen',
-            msg
-          )
-        );
+      sendSsoCallbackHtml(
+        res,
+        200,
+        { type: 'SSO_ERROR', error: msg },
+        'SSO fehlgeschlagen',
+        msg
+      );
     }
   };
 
@@ -1202,7 +1355,7 @@ async function startServer() {
         logoutUrl: settings.ssoLogoutUrl,
         issuerUrl: settings.ssoIssuerUrl,
         clientId: settings.ssoClientId,
-        postLogoutRedirectUri: getSsoLogoutCallbackUrl(req),
+        postLogoutRedirectUri: getSsoLogoutCallbackUrl(req, settings.publicUrl),
         idTokenHint: ssoHint?.idToken,
       });
     }
@@ -1305,7 +1458,7 @@ async function startServer() {
       return;
     }
 
-    const { origin, rpId } = getWebAuthnContext(req);
+    const { origin, rpId } = getWebAuthnContext(req, settings.publicUrl);
     const existing = store.listUserWebAuthnCredentials(req.user!.id);
     const options = await createWebAuthnRegistrationOptions({
       rpName: settings.instanceName || 'SSH Console',
@@ -5728,7 +5881,7 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distDir));
+    app.use(express.static(distDir, { dotfiles: 'ignore' }));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });

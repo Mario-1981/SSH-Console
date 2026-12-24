@@ -152,10 +152,73 @@ fn parse_ping_ms(output: &str) -> Option<u64> {
     Some(parsed.round().max(1.0) as u64)
 }
 
+fn is_blocked_bmc_ip(raw: &str) -> Option<&'static str> {
+    let ip: IpAddr = match raw.parse() {
+        Ok(addr) => addr,
+        Err(_) => return Some("Ungültige BMC-IP-Adresse."),
+    };
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, c, d] = v4.octets();
+            if a == 0 {
+                return Some("Ungültige BMC-Adresse (0.0.0.0/8).");
+            }
+            if a == 127 {
+                return Some("Loopback-Adressen (127.0.0.0/8) sind als BMC-Ziel nicht zulässig.");
+            }
+            if a == 169 && b == 254 {
+                return Some("Link-Local- und Cloud-Metadaten-Adressen (169.254.0.0/16) sind als BMC-Ziel nicht zulässig.");
+            }
+            if a == 100 && b == 100 && c == 100 && d == 200 {
+                return Some("Cloud-Metadaten-Adressen sind als BMC-Ziel nicht zulässig.");
+            }
+            None
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            if segs[0] == 0 && segs[1] == 0 && segs[2] == 0 && segs[3] == 0 && segs[4] == 0 && segs[5] == 0xffff {
+                let mapped = std::net::Ipv4Addr::new(
+                    (segs[6] >> 8) as u8,
+                    (segs[6] & 0xff) as u8,
+                    (segs[7] >> 8) as u8,
+                    (segs[7] & 0xff) as u8,
+                );
+                return is_blocked_bmc_ip(&mapped.to_string());
+            }
+            if v6.is_unspecified() || v6.is_loopback() {
+                return Some("Loopback- und unspezifizierte IPv6-Adressen sind als BMC-Ziel nicht zulässig.");
+            }
+            if (segs[0] & 0xffc0) == 0xfe80 {
+                return Some("Link-Local-IPv6-Adressen (fe80::/10) sind als BMC-Ziel nicht zulässig.");
+            }
+            if segs == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254] {
+                return Some("Cloud-Metadaten-Adressen sind als BMC-Ziel nicht zulässig.");
+            }
+            None
+        }
+    }
+}
+
 /// Prüft die HTTPS-Erreichbarkeit einer BMC-IP auf Port 443 (inkl. selbstsignierter Zertifikate).
 pub async fn check_bmc_https(server_id: &str, slot: u8, bmc_ip: &str) -> BmcCheckResult {
     let clean_ip = bmc_ip.trim();
     let checked_at = Utc::now().to_rfc3339();
+    if let Some(reason) = is_blocked_bmc_ip(clean_ip) {
+        return BmcCheckResult {
+            server_id: server_id.to_string(),
+            slot,
+            bmc_ip_address: clean_ip.to_string(),
+            url: String::new(),
+            port: 443,
+            reachable: false,
+            http_status: None,
+            tls_protocol: None,
+            latency_ms: None,
+            checked_at,
+            error: Some(reason.to_string()),
+        };
+    }
+
     let is_ipv6 = clean_ip
         .parse::<IpAddr>()
         .map(|addr| addr.is_ipv6())
@@ -173,6 +236,10 @@ pub async fn check_bmc_https(server_id: &str, slot: u8, bmc_ip: &str) -> BmcChec
             "-k",
             "-I",
             "-sS",
+            "--proto",
+            "=https",
+            "--max-redirs",
+            "0",
             "--max-time",
             "4",
             "--connect-timeout",

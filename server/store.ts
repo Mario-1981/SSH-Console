@@ -1521,15 +1521,19 @@ class Store {
     username: string;
     displayName: string;
     email: string;
+    emailVerified?: boolean;
   }): { user: StoredUser; created: boolean } {
     const ssoKey = `${this.db.settings.ssoIssuerUrl || this.db.settings.ssoAuthUrl}::${profile.sub}`;
+    // 1. Primary lookup: immutable cryptographic IdP subject binding (issuer::sub)
     let user = this.db.users.find((u) => u.ssoSubject === ssoKey);
-    if (!user && profile.email) {
+    // 2. Safe one-time linking by email ONLY when the IdP explicitly asserts email_verified=true
+    //    and the target account is not already bound to another SSO subject.
+    //    Never auto-link by preferred_username alone (prevents OAuth/OIDC Pre-Hijacking).
+    if (!user && profile.email && profile.emailVerified === true) {
       const emailLower = profile.email.toLowerCase();
-      user = this.db.users.find((u) => u.email && u.email.toLowerCase() === emailLower);
-    }
-    if (!user) {
-      user = this.findUserByUsername(profile.username);
+      user = this.db.users.find(
+        (u) => !u.ssoSubject && u.email && u.email.toLowerCase() === emailLower
+      );
     }
 
     if (user) {

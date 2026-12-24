@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import type { Request } from 'express';
 import { ml_dsa65, ml_dsa87 } from '@noble/post-quantum/ml-dsa.js';
 import {
@@ -49,6 +51,7 @@ export interface SsoStateEntry {
 export interface PendingTwoFactorTicket {
   userId: string;
   webauthnChallenge?: string;
+  failedAttempts: number;
   expiresAt: number;
 }
 
@@ -102,12 +105,15 @@ export function consumeSsoState(state: string): SsoStateEntry | null {
   return entry.expiresAt > Date.now() ? entry : null;
 }
 
+const MAX_2FA_ATTEMPTS_PER_TICKET = 5;
+
 export function createTwoFactorTicket(userId: string, webauthnChallenge?: string): string {
   pruneMap(twoFactorTickets);
   const ticket = crypto.randomBytes(24).toString('hex');
   twoFactorTickets.set(ticket, {
     userId,
     webauthnChallenge,
+    failedAttempts: 0,
     expiresAt: Date.now() + 5 * 60_000,
   });
   return ticket;
@@ -119,12 +125,95 @@ export function peekTwoFactorTicket(ticket: string): PendingTwoFactorTicket | nu
   return entry && entry.expiresAt > Date.now() ? entry : null;
 }
 
+export function recordFailedTwoFactorAttempt(ticket: string): { locked: boolean } {
+  pruneMap(twoFactorTickets);
+  const entry = twoFactorTickets.get(ticket);
+  if (!entry) return { locked: true };
+  entry.failedAttempts += 1;
+  if (entry.failedAttempts >= MAX_2FA_ATTEMPTS_PER_TICKET) {
+    twoFactorTickets.delete(ticket);
+    return { locked: true };
+  }
+  return { locked: false };
+}
+
 export function consumeTwoFactorTicket(ticket: string): PendingTwoFactorTicket | null {
   pruneMap(twoFactorTickets);
   const entry = twoFactorTickets.get(ticket);
   if (!entry) return null;
   twoFactorTickets.delete(ticket);
   return entry.expiresAt > Date.now() ? entry : null;
+}
+
+// ── Auth Rate Limiter (Credential Stuffing & Brute-Force Protection) ─────────
+
+interface RateLimitBucket {
+  timestamps: number[];
+  expiresAt: number;
+}
+
+const AUTH_RATE_WINDOW_MS = 15 * 60_000;
+const AUTH_MAX_BUCKETS = 10_000;
+const authRateBuckets = new Map<string, RateLimitBucket>();
+
+function pruneRateBuckets(now: number): void {
+  if (authRateBuckets.size < AUTH_MAX_BUCKETS) return;
+  for (const [k, b] of authRateBuckets.entries()) {
+    if (b.expiresAt <= now) authRateBuckets.delete(k);
+  }
+  while (authRateBuckets.size >= AUTH_MAX_BUCKETS) {
+    const oldest = authRateBuckets.keys().next().value;
+    if (!oldest) break;
+    authRateBuckets.delete(oldest);
+  }
+}
+
+export function extractClientIp(req: Request): string {
+  const fwd = req.headers['x-forwarded-for'];
+  if (typeof fwd === 'string' && fwd.trim()) {
+    const first = fwd.split(',')[0].trim();
+    if (first && first.length <= 64) return first;
+  }
+  const realIp = req.headers['x-real-ip'];
+  if (typeof realIp === 'string' && realIp.trim() && realIp.trim().length <= 64) {
+    return realIp.trim();
+  }
+  return req.socket?.remoteAddress || req.ip || 'unknown';
+}
+
+export function checkAuthRateLimit(
+  bucketKey: string,
+  maxAttempts: number,
+  windowMs = AUTH_RATE_WINDOW_MS
+): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const bucket = authRateBuckets.get(bucketKey);
+  if (!bucket) return { allowed: true, retryAfterSec: 0 };
+  const cutoff = now - windowMs;
+  bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
+  if (bucket.timestamps.length === 0) {
+    authRateBuckets.delete(bucketKey);
+    return { allowed: true, retryAfterSec: 0 };
+  }
+  if (bucket.timestamps.length >= maxAttempts) {
+    const retryAfterMs = Math.max(1000, bucket.timestamps[0] + windowMs - now);
+    return { allowed: false, retryAfterSec: Math.ceil(retryAfterMs / 1000) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+export function recordAuthFailure(bucketKey: string, windowMs = AUTH_RATE_WINDOW_MS): void {
+  const now = Date.now();
+  pruneRateBuckets(now);
+  const cutoff = now - windowMs;
+  const existing = authRateBuckets.get(bucketKey);
+  const timestamps = existing ? existing.timestamps.filter((t) => t > cutoff) : [];
+  timestamps.push(now);
+  authRateBuckets.set(bucketKey, { timestamps, expiresAt: now + windowMs });
+}
+
+export function clearAuthFailures(bucketKey: string): void {
+  authRateBuckets.delete(bucketKey);
 }
 
 export function storePendingTotpSetup(userId: string, secret: string) {
@@ -166,30 +255,58 @@ export function consumeWebAuthnChallenge(challengeId: string): PendingWebAuthnCh
   return entry.expiresAt > Date.now() ? entry : null;
 }
 
-// ── Origin / RP ID helpers ───────────────────────────────────────────────────
+// ── Origin / RP ID helpers (Host Header / Reset-Poisoning hardened) ──────────
 
-export function getPublicAppOrigin(req: Request): string {
-  const envUrl = (process.env.APP_URL || '').trim().replace(/\/+$/, '');
-  if (envUrl) return envUrl;
-  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-  if (originHeader && /^https?:\/\/[^/\s]+$/i.test(originHeader)) {
-    return originHeader.replace(/\/+$/, '');
+const SAFE_HOST_HEADER_RE =
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*|\[[0-9a-f:]+\])(?::\d{1,5})?$/i;
+
+function parseStrictOrigin(raw: string | undefined | null): string | null {
+  const trimmed = (raw || '').trim();
+  if (!trimmed || trimmed.length > 256) return null;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return null;
+    if (parsed.username || parsed.password) return null;
+    if (!SAFE_HOST_HEADER_RE.test(parsed.host)) return null;
+    return parsed.origin;
+  } catch {
+    return null;
   }
-  const proto =
-    String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim() ||
-    (req.secure ? 'https' : 'http');
+}
+
+function sanitizeHostHeader(raw: string | undefined | null): string | null {
+  const first = String(raw || '').split(',')[0].trim();
+  if (!first || first.length > 253) return null;
+  if (!SAFE_HOST_HEADER_RE.test(first)) return null;
+  return first;
+}
+
+export function getPublicAppOrigin(req: Request, configuredPublicUrl?: string): string {
+  const fromConfig = parseStrictOrigin(configuredPublicUrl);
+  if (fromConfig) return fromConfig;
+  const fromEnv = parseStrictOrigin(process.env.SSH_CONSOLE_PUBLIC_URL || process.env.APP_URL);
+  if (fromEnv) return fromEnv;
+  const fromOriginHeader = parseStrictOrigin(
+    typeof req.headers.origin === 'string' ? req.headers.origin : ''
+  );
+  if (fromOriginHeader) return fromOriginHeader;
+  const rawProto = String(req.headers['x-forwarded-proto'] ?? '').split(',')[0].trim().toLowerCase();
+  const proto = rawProto === 'https' || rawProto === 'http' ? rawProto : req.secure ? 'https' : 'http';
   const host =
-    String(req.headers['x-forwarded-host'] ?? '').split(',')[0].trim() ||
-    String(req.headers.host ?? 'localhost:3000').trim();
+    sanitizeHostHeader(
+      typeof req.headers['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'] : ''
+    ) ||
+    sanitizeHostHeader(typeof req.headers.host === 'string' ? req.headers.host : '') ||
+    'localhost:3000';
   return `${proto}://${host}`;
 }
 
-export function getSsoCallbackUrl(req: Request): string {
-  return `${getPublicAppOrigin(req)}/api/auth/sso/callback`;
+export function getSsoCallbackUrl(req: Request, configuredPublicUrl?: string): string {
+  return `${getPublicAppOrigin(req, configuredPublicUrl)}/api/auth/sso/callback`;
 }
 
-export function getSsoLogoutCallbackUrl(req: Request): string {
-  return `${getPublicAppOrigin(req)}/api/auth/sso/logout-callback`;
+export function getSsoLogoutCallbackUrl(req: Request, configuredPublicUrl?: string): string {
+  return `${getPublicAppOrigin(req, configuredPublicUrl)}/api/auth/sso/logout-callback`;
 }
 
 // Ephemeral server-side-only SSO session metadata (keeps id_token_hint strictly
@@ -230,12 +347,14 @@ export function consumeSsoSessionHint(
   return { isSso: entry.isSso, idToken: entry.idToken };
 }
 
-export function getWebAuthnContext(req: Request): { origin: string; rpId: string } {
-  const originHeader = typeof req.headers.origin === 'string' ? req.headers.origin.trim() : '';
-  const baseOrigin =
-    originHeader && /^https?:\/\/[^/\s]+$/i.test(originHeader)
-      ? originHeader.replace(/\/+$/, '')
-      : getPublicAppOrigin(req);
+export function getWebAuthnContext(
+  req: Request,
+  configuredPublicUrl?: string
+): { origin: string; rpId: string } {
+  const fromOriginHeader = parseStrictOrigin(
+    typeof req.headers.origin === 'string' ? req.headers.origin : ''
+  );
+  const baseOrigin = fromOriginHeader || getPublicAppOrigin(req, configuredPublicUrl);
   try {
     const parsed = new URL(baseOrigin);
     return {
@@ -284,6 +403,96 @@ const discoveryMetaCache = new Map<
   { jwksUri: string; endSessionEndpoint: string; expiresAt: number }
 >();
 
+function parseIpv6Segments(raw: string): number[] | null {
+  let s = raw.trim().toLowerCase();
+  const zoneIdx = s.indexOf('%');
+  if (zoneIdx !== -1) s = s.slice(0, zoneIdx);
+  // Convert trailing embedded IPv4 (e.g. ::ffff:169.254.169.254) into two hex groups
+  const lastColon = s.lastIndexOf(':');
+  if (lastColon !== -1 && s.slice(lastColon + 1).includes('.')) {
+    const v4 = s.slice(lastColon + 1);
+    if (!net.isIPv4(v4)) return null;
+    const octets = v4.split('.').map(Number);
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    s = `${s.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = s.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':') : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':') : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0 || (halves.length === 1 && left.length !== 8)) return null;
+  const parts = [...left, ...new Array<string>(missing).fill('0'), ...right];
+  if (parts.length !== 8) return null;
+  const segs: number[] = [];
+  for (const p of parts) {
+    if (!/^[0-9a-f]{1,4}$/.test(p)) return null;
+    segs.push(parseInt(p, 16));
+  }
+  return segs;
+}
+
+function isBlockedOutboundIp(rawIp: string): boolean {
+  const clean = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  const ver = net.isIP(clean);
+  if (ver === 4) {
+    const parts = clean.split('.').map((n) => Number(n));
+    const [a, b, c, d] = parts;
+    // Block 0.0.0.0/8, 127.0.0.0/8 (loopback), 169.254.0.0/16 (link-local / cloud metadata), 100.100.100.200 (Alibaba metadata)
+    if (a === 0 || a === 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 100 && b === 100 && c === 100 && d === 200) return true;
+    return false;
+  }
+  if (ver === 6) {
+    const segs = parseIpv6Segments(clean);
+    if (!segs) return true;
+    // IPv4-mapped IPv6 (::ffff:0:0/96) — handles both dotted and WHATWG hex forms
+    if (
+      segs[0] === 0 &&
+      segs[1] === 0 &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0xffff
+    ) {
+      const mapped = `${(segs[6] >> 8) & 0xff}.${segs[6] & 0xff}.${(segs[7] >> 8) & 0xff}.${segs[7] & 0xff}`;
+      return isBlockedOutboundIp(mapped);
+    }
+    // Unspecified (::) or Loopback (::1)
+    if (
+      segs[0] === 0 &&
+      segs[1] === 0 &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0 &&
+      segs[6] === 0 &&
+      (segs[7] === 0 || segs[7] === 1)
+    ) {
+      return true;
+    }
+    // IPv6 link-local fe80::/10
+    if ((segs[0] & 0xffc0) === 0xfe80) return true;
+    // AWS IPv6 IMDS fd00:ec2::254
+    if (
+      segs[0] === 0xfd00 &&
+      segs[1] === 0x0ec2 &&
+      segs[2] === 0 &&
+      segs[3] === 0 &&
+      segs[4] === 0 &&
+      segs[5] === 0 &&
+      segs[6] === 0 &&
+      segs[7] === 0x0254
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 export function validateExternalEndpointUrl(rawUrl: string): string {
   const trimmed = rawUrl.trim();
   let parsed: URL;
@@ -295,12 +504,48 @@ export function validateExternalEndpointUrl(rawUrl: string): string {
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
     throw new Error('SSO-Endpunkte müssen mit https:// (oder http:// im lokalen Netz) beginnen.');
   }
-  const host = parsed.hostname.toLowerCase();
-  // Block cloud metadata endpoints
-  if (host === '169.254.169.254' || host === 'metadata.google.internal' || host === 'fd00:ec2::254') {
-    throw new Error('Metadaten-Adressen sind als SSO-Endpunkt nicht zulässig.');
+  if (parsed.username || parsed.password) {
+    throw new Error('Benutzerinformationen in SSO-Endpunkt-URLs sind nicht zulässig.');
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    throw new Error('Ungültige URL: Hostname fehlt.');
+  }
+  if (
+    host === 'localhost' ||
+    host.endsWith('.localhost') ||
+    host === 'metadata.google.internal' ||
+    host === 'metadata.goog' ||
+    host === 'instance-data' ||
+    isBlockedOutboundIp(host)
+  ) {
+    throw new Error('Loopback-, Link-Local- und Metadaten-Adressen sind als SSO-Endpunkt nicht zulässig.');
   }
   return parsed.toString();
+}
+
+export async function assertSafeOutboundEndpoint(rawUrl: string): Promise<string> {
+  const safeUrl = validateExternalEndpointUrl(rawUrl);
+  const parsed = new URL(safeUrl);
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (net.isIP(host) === 0) {
+    try {
+      const records = await dns.lookup(host, { all: true });
+      for (const rec of records) {
+        if (isBlockedOutboundIp(rec.address)) {
+          throw new Error(
+            'Ziel-Hostname löst auf eine unzulässige Loopback-, Link-Local- oder Metadaten-Adresse auf.'
+          );
+        }
+      }
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('unzulässige')) {
+        throw err;
+      }
+      // If DNS lookup fails here, let fetch report the normal network error
+    }
+  }
+  return safeUrl;
 }
 
 export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
@@ -316,12 +561,14 @@ export async function discoverOidcConfiguration(issuerUrl: string): Promise<{
   const discoveryUrl = cleanIssuer.endsWith('/.well-known/openid-configuration')
     ? cleanIssuer
     : `${cleanIssuer}/.well-known/openid-configuration`;
+  await assertSafeOutboundEndpoint(discoveryUrl);
 
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 10_000);
   try {
     const res = await fetch(discoveryUrl, {
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -466,7 +713,7 @@ export async function buildSsoLogoutAction(params: {
 }
 
 async function fetchJwksKeys(jwksUri: string, forceRefresh = false): Promise<OidcJwk[]> {
-  const safeUri = validateExternalEndpointUrl(jwksUri);
+  const safeUri = await assertSafeOutboundEndpoint(jwksUri);
   const now = Date.now();
   if (!forceRefresh) {
     const cached = jwksCache.get(safeUri);
@@ -479,6 +726,7 @@ async function fetchJwksKeys(jwksUri: string, forceRefresh = false): Promise<Oid
   try {
     const res = await fetch(safeUri, {
       headers: { Accept: 'application/json' },
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -784,6 +1032,7 @@ export interface SsoUserProfile {
   username: string;
   displayName: string;
   email: string;
+  emailVerified: boolean;
   idToken?: string;
   idTokenAlg?: SupportedOidcSigningAlg;
   idTokenPostQuantum?: boolean;
@@ -801,7 +1050,7 @@ export async function exchangeSsoCodeForProfile(params: {
   redirectUri: string;
   expectedNonce?: string;
 }): Promise<SsoUserProfile> {
-  const tokenEndpoint = validateExternalEndpointUrl(params.tokenUrl);
+  const tokenEndpoint = await assertSafeOutboundEndpoint(params.tokenUrl);
   const body = new URLSearchParams({
     grant_type: 'authorization_code',
     code: params.code,
@@ -829,6 +1078,7 @@ export async function exchangeSsoCodeForProfile(params: {
         Accept: 'application/json',
       },
       body: body.toString(),
+      redirect: 'error',
       signal: controller.signal,
     });
     tokenJson = (await tokenRes.json().catch(() => ({}))) as typeof tokenJson;
@@ -872,7 +1122,7 @@ export async function exchangeSsoCodeForProfile(params: {
   }
 
   if (params.userinfoUrl && tokenJson.access_token) {
-    const userinfoEndpoint = validateExternalEndpointUrl(params.userinfoUrl);
+    const userinfoEndpoint = await assertSafeOutboundEndpoint(params.userinfoUrl);
     const uiCtrl = new AbortController();
     const uiTimer = setTimeout(() => uiCtrl.abort(), 10_000);
     try {
@@ -881,6 +1131,7 @@ export async function exchangeSsoCodeForProfile(params: {
           Authorization: `Bearer ${tokenJson.access_token}`,
           Accept: 'application/json',
         },
+        redirect: 'error',
         signal: uiCtrl.signal,
       });
       if (uiRes.ok) {
@@ -902,6 +1153,7 @@ export async function exchangeSsoCodeForProfile(params: {
   }
 
   const email = typeof claims.email === 'string' ? claims.email.trim() : '';
+  const emailVerified = claims.email_verified === true;
   const preferred =
     typeof claims.preferred_username === 'string' && claims.preferred_username.trim()
       ? claims.preferred_username.trim()
@@ -927,6 +1179,7 @@ export async function exchangeSsoCodeForProfile(params: {
     username: sanitizedUsername,
     displayName: displayName.slice(0, 64),
     email,
+    emailVerified,
     idToken: typeof tokenJson.id_token === 'string' && tokenJson.id_token.trim()
       ? tokenJson.id_token.trim()
       : undefined,
